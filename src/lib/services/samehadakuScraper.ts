@@ -31,27 +31,35 @@ export interface SamehadakuResolvedStream {
 
 export class SamehadakuScraper {
   /**
-   * HTTPS GET with mobile User-Agent to bypass Cloudflare and timeout guard
+   * HTTPS GET with timeout guard. Mengembalikan '' bila gagal atau status >= 400.
    */
-  public static async fetch(url: string, timeoutMs: number = 8000): Promise<string> {
+  public static async fetch(url: string, timeoutMs: number = 8000, redirectsLeft: number = 5): Promise<string> {
     return new Promise((resolve) => {
       try {
-        const fullUrl = url.startsWith('http') ? url : `${BASE_URL}${url}`;
-        const u = new URL(fullUrl);
+        const u = new URL(url, BASE_URL);
         const req = https.get(u.href, {
           headers: {
             'User-Agent': MOBILE_UA,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Referer': BASE_URL
+            'Referer': `${u.origin}/`
           },
           timeout: timeoutMs,
         }, (res) => {
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            return resolve(this.fetch(res.headers.location, timeoutMs));
+          const status = res.statusCode || 0;
+          if (status >= 300 && status < 400 && res.headers.location) {
+            res.resume();
+            if (redirectsLeft <= 0) return resolve('');
+            return resolve(this.fetch(new URL(res.headers.location, u).href, timeoutMs, redirectsLeft - 1));
+          }
+          if (status >= 400) {
+            res.resume();
+            return resolve('');
           }
           let body = '';
+          res.setEncoding('utf8');
           res.on('data', chunk => body += chunk);
           res.on('end', () => resolve(body));
+          res.on('error', () => resolve(''));
         });
         req.on('timeout', () => {
           req.destroy();
@@ -62,6 +70,39 @@ export class SamehadakuScraper {
         resolve('');
       }
     });
+  }
+
+  /**
+   * Ambil semua episode satu serial dari halaman serialnya.
+   * Hanya tautan dengan slug serial yang sama yang diterima, supaya episode
+   * anime lain di sidebar tidak ikut masuk.
+   */
+  public static async getSeriesEpisodes(episodeUrl: string): Promise<{ ordinal: number; url: string }[]> {
+    const slug = episodeUrl.match(/\/([^/]+)-episode-\d+[^/]*\/?$/i)?.[1];
+    if (!slug) return [];
+
+    const collect = (html: string) => {
+      const found = new Map<number, string>();
+      for (const m of html.matchAll(/href=['"]([^'"?#]+?)\/?['"]/gi)) {
+        const ep = m[1].match(/\/([^/]+)-episode-(\d+)(?:-(?:end|tamat|final))?$/i);
+        if (ep && ep[1].toLowerCase() === slug.toLowerCase()) {
+          found.set(parseInt(ep[2], 10), new URL(`${m[1]}/`, episodeUrl).href);
+        }
+      }
+      return found;
+    };
+
+    const page = await this.fetch(episodeUrl);
+    const episodes = collect(page);
+    const seriesLinks = [...new Set([...page.matchAll(/href=['"]([^'"]*\/anime\/[^'"/]+\/?)['"]/gi)].map(m => m[1]))];
+    for (const link of seriesLinks.slice(0, 3)) {
+      const fromSeries = collect(await this.fetch(new URL(link, episodeUrl).href));
+      if (fromSeries.size > 0) {
+        for (const [ordinal, url] of fromSeries) episodes.set(ordinal, url);
+        break;
+      }
+    }
+    return [...episodes].map(([ordinal, url]) => ({ ordinal, url })).sort((x, y) => x.ordinal - y.ordinal);
   }
 
   /**
@@ -111,7 +152,7 @@ export class SamehadakuScraper {
           type
         });
 
-        const req = https.request(`${BASE_URL}/wp-admin/admin-ajax.php`, {
+        const req = https.request(new URL('/wp-admin/admin-ajax.php', refererUrl).href, {
           method: 'POST',
           headers: {
             'User-Agent': MOBILE_UA,
@@ -217,7 +258,7 @@ export class SamehadakuScraper {
         if (nume === '1') continue;
 
         const mirrorUrl = await this.resolvePlayerAjax(postId, nume, 'urliframe', episodeUrl);
-        if (mirrorUrl && (mirrorUrl.includes('mega.nz') || mirrorUrl.includes('blogger.com') || mirrorUrl.includes('vidhide'))) {
+        if (mirrorUrl && mirrorUrl.startsWith('http')) {
           let quality = '720p';
           if (serverName.includes('1080')) quality = '1080p';
           else if (serverName.includes('480')) quality = '480p';
