@@ -8,6 +8,7 @@ import { NontonAnimeIDScraper } from '@/lib/services/nontonanimeidScraper';
 import { isAllowedStreamHost } from '@/lib/services/streamSecurity';
 import { TursoService } from '@/lib/services/tursoService';
 import { getTursoClient } from '@/lib/db/tursoClient';
+import { findAniListCovers, isSourceSiteCover } from '@/lib/services/coverService';
 
 const LIVE_DATA_PATH = path.resolve('src/lib/data/live_data.json');
 
@@ -39,6 +40,9 @@ export interface OngoingSyncReport {
   /** Masalah yang membuat status menjadi partial atau error */
   failures: string[];
   warnings: string[];
+  coversUpdated: { animeTitle: string; matchedTitle: string }[];
+  /** Cover masih dari situs sumber karena judulnya tidak ada yang sama persis di AniList */
+  coversUnmatched: string[];
   /** Episode yang belum sempat diproses dan dilanjutkan pada run berikutnya */
   remainingBackfill: number;
   message: string;
@@ -549,6 +553,29 @@ export class OngoingSyncService {
     }
   }
 
+  /** Ganti cover yang masih mengarah ke situs sumber dengan poster AniList. Cover lain tidak disentuh. */
+  private static async replaceSourceCovers(report: OngoingSyncReport, options: SyncOptions): Promise<void> {
+    const targets = db.getAnimeList().filter((a) => isSourceSiteCover(a.posterUrl));
+    if (targets.length === 0) return;
+    console.log(`[OngoingSyncService] Mencari ${targets.length} cover di AniList`);
+    const { matches, unmatched, error } = await findAniListCovers(targets);
+    if (error) report.warnings.push(`Pencarian cover berhenti: ${error}. Dilanjutkan pada run berikutnya`);
+    report.coversUnmatched = unmatched.map((a) => a.canonicalTitle);
+    for (const { anime, posterUrl, bannerUrl, matchedTitle } of matches) {
+      const banner = isSourceSiteCover(anime.bannerUrl) ? bannerUrl : null;
+      try {
+        if (!options.dryRun && getTursoClient() &&
+          !(await TursoService.replaceCover(anime.id, anime.posterUrl || null, posterUrl, banner))) continue;
+      } catch (err) {
+        report.failures.push(`Gagal menyimpan cover ${anime.canonicalTitle}: ${errorMessage(err)}`);
+        continue;
+      }
+      anime.posterUrl = posterUrl;
+      if (banner) anime.bannerUrl = banner;
+      report.coversUpdated.push({ animeTitle: anime.canonicalTitle, matchedTitle });
+    }
+  }
+
   /**
    * Sinkronkan anime ongoing dari Otakudesu, Samehadaku, dan NontonAnimeID ke Turso.
    * Daftar episode di sumber dibandingkan dengan database, jadi anime baru mendapat
@@ -559,7 +586,7 @@ export class OngoingSyncService {
     const store = db as any;
     const report: OngoingSyncReport = {
       timestamp, status: 'no_updates', checkedAnimeCount: 0, newAnimeCount: 0, newEpisodesCount: 0,
-      updates: [], skipped: [], failures: [], warnings: [], remainingBackfill: 0, message: '',
+      updates: [], skipped: [], failures: [], warnings: [], coversUpdated: [], coversUnmatched: [], remainingBackfill: 0, message: '',
     };
     console.log(`[OngoingSyncService] Mulai sync ${options.dryRun ? '(mode uji) ' : ''}${timestamp}`);
 
@@ -717,7 +744,9 @@ export class OngoingSyncService {
       report.newAnimeCount = savedNew.length;
       report.newEpisodesCount = report.updates.length;
 
-      if (!options.dryRun && report.updates.length > 0) {
+      await this.replaceSourceCovers(report, options);
+
+      if (!options.dryRun && report.updates.length + report.coversUpdated.length > 0) {
         if (getTursoClient()) {
           const { CharacterService } = await import('./characterService');
           for (const id of savedNew) {
@@ -731,9 +760,9 @@ export class OngoingSyncService {
         }
       }
 
-      report.status = report.failures.length > 0 ? 'partial' : report.updates.length > 0 ? 'success' : 'no_updates';
+      report.status = report.failures.length > 0 ? 'partial' : report.updates.length + report.coversUpdated.length > 0 ? 'success' : 'no_updates';
       const verb = options.dryRun ? 'akan ditambahkan' : 'tersimpan';
-      report.message = `${report.newEpisodesCount} episode ${verb} (${report.newAnimeCount} anime baru), ${report.skipped.length} dilewati karena belum ada video, ${report.failures.length} masalah.`;
+      report.message = `${report.newEpisodesCount} episode ${verb} (${report.newAnimeCount} anime baru), ${report.coversUpdated.length} cover diganti, ${report.skipped.length} dilewati karena belum ada video, ${report.failures.length} masalah.`;
     } catch (err) {
       report.status = 'error';
       report.failures.push(errorMessage(err));

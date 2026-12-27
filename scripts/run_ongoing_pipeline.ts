@@ -29,12 +29,14 @@ async function main() {
   console.log(`Anime baru: ${report.newAnimeCount}`);
   console.log(`Episode baru: ${report.newEpisodesCount}`);
   console.log(`Dilewati (belum ada video): ${report.skipped.length}`);
+  console.log(`Cover diganti: ${report.coversUpdated.length}`);
   console.log(`Sisa episode lama untuk run berikutnya: ${report.remainingBackfill}`);
 
   const byAnime = new Map<string, number[]>();
   for (const u of report.updates) byAnime.set(u.animeTitle, [...(byAnime.get(u.animeTitle) || []), u.episodeNumber]);
   for (const [title, eps] of byAnime) console.log(`  + ${title}: ${eps.sort((a, b) => a - b).join(', ')}`);
   for (const s of report.skipped.slice(0, 40)) console.log(`  - ${s.animeTitle} ${s.episodeNumber}: ${s.reason}`);
+  if (report.coversUnmatched.length > 0) console.log(`  ? Cover perlu diisi manual: ${report.coversUnmatched.join('; ')}`);
   for (const w of report.warnings) console.log(`  ! ${w}`);
   for (const f of report.failures) console.error(`  x ${f}`);
 

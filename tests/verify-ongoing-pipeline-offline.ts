@@ -39,7 +39,7 @@ function page(url: URL): { status: number; body?: string; location?: string } {
   const p = url.pathname;
   if (url.origin === OTAKU) {
     if (p === '/ongoing-anime/') {
-      return { status: 200, body: otaku.map((s) => `<div class="detpost"><div class="epz"><i></i> Episode ${Math.max(...s.episodes)}</div><div class="epztipe"><i></i> Senin</div><div class="thumb"><a href="${OTAKU}/anime/${s.slug}/"><div class="thumbz"><img src="https://x/p.jpg" /><h2 class="jdlflm">${s.title}</h2></div></a></div></div>`).join('') };
+      return { status: 200, body: otaku.map((s) => `<div class="detpost"><div class="epz"><i></i> Episode ${Math.max(...s.episodes)}</div><div class="epztipe"><i></i> Senin</div><div class="thumb"><a href="${OTAKU}/anime/${s.slug}/"><div class="thumbz"><img src="${OTAKU}/wp-content/${s.slug}.jpg" /><h2 class="jdlflm">${s.title}</h2></div></a></div></div>`).join('') };
     }
     const s = otaku.find((x) => p === `/anime/${x.slug}/`);
     if (s) {
@@ -98,7 +98,14 @@ function respond(cb: (res: any) => void, status: number, body = '', location?: s
   };
   return req;
 };
-globalThis.fetch = (async () => { throw new Error('jaringan diblokir di tes'); }) as any;
+// AniList tiruan: hanya mengenal season 1 dan 2 dari "Zzuji Kota Awan"
+const media = (romaji: string, cover: string) => ({ title: { romaji, english: null }, synonyms: [], coverImage: { extraLarge: `https://s4.anilist.co/${cover}.jpg` }, bannerImage: null });
+globalThis.fetch = (async (url: string, init: any) => {
+  const { variables } = JSON.parse(init?.body || '{}');
+  if (!String(url).includes('anilist') || !variables?.s0) throw new Error('jaringan diblokir di tes');
+  const data = Object.fromEntries(Object.keys(variables).map((k) => [k.replace('s', 'r'), { media: [media('Zzuji Kota Awan 2nd Season', 'salah'), media('Zzuji Kota Awan', 'benar')] }]));
+  return { ok: true, status: 200, headers: new Map(), json: async () => ({ data }) };
+}) as any;
 
 const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 
@@ -108,6 +115,7 @@ async function main() {
 
   const { OngoingSyncService } = await import('../src/lib/services/ongoingSyncService');
   const { TursoService } = await import('../src/lib/services/tursoService');
+  const { normalizeTitle } = await import('../src/lib/services/coverService');
   const { getTursoClient } = await import('../src/lib/db/tursoClient');
   const { deduplicateTurso } = await import('../scripts/deduplicate_anime');
   const client = getTursoClient()!;
@@ -118,6 +126,9 @@ async function main() {
   };
   const q = async (sql: string, ...args: any[]) => (await client.execute({ sql, args })).rows as any[];
   const ordinals = async (id: string) => (await q('SELECT ordinal FROM episodes WHERE anime_id = ? ORDER BY ordinal', id)).map((r) => Number(r.ordinal));
+
+  // Cover bawaan dianggap sudah benar, supaya tes hanya mencari cover anime tiruan
+  await client.execute("UPDATE anime SET poster_url = 'https://s4.anilist.co/lama.jpg'");
 
   const live = 'src/lib/data/live_data.json';
   const liveBefore = fs.statSync(live).mtimeMs;
@@ -154,6 +165,16 @@ async function main() {
   assert(late.newEpisodesCount === 1 && (await ordinals(A)).includes(5), 'Episode 5 masuk setelah videonya ada');
   assert(Number(row.t) === 12, `Jumlah episode tetap 12 (${row.t})`);
   assert(row.synopsis === 'EDIT ADMIN', 'Sinopsis hasil edit tidak tertimpa');
+
+  console.log('\nCover');
+  const cover = async (id: string) => (await q('SELECT poster_url p FROM anime WHERE id = ?', id))[0].p;
+  assert(await cover(A) === 'https://s4.anilist.co/benar.jpg', 'Cover situs sumber diganti AniList, tidak tertukar dengan season 2');
+  assert(again.coversUnmatched.includes('Qqtes Laut Biru') && !(await cover(B)), 'Judul yang tidak cocok dilaporkan dan tidak diisi poster lain');
+  assert(await cover('anime-aoashi') === 'https://s4.anilist.co/lama.jpg', 'Cover lain tidak disentuh');
+  assert(!(await TursoService.replaceCover(A, 'https://otakudesu.host/lama.jpg', 'x', null)), 'Cover yang baru diubah admin tidak tertimpa');
+  const same2 = (x: string, y: string) => normalizeTitle(x) === normalizeTitle(y);
+  assert(same2('X Tensei II', 'X Tensei 2nd Season') && same2('X Tensei Season 2 Part 2', 'X Tensei 2nd Season Cour 2'), 'Variasi penulisan season dianggap sama');
+  assert(!same2('X Tensei', 'X Tensei Season 2') && !same2('X Tensei Season 2', 'X Tensei Season 2 Part 2'), 'Season atau part berbeda tidak dianggap sama');
 
   console.log('\n4. Video tidak bisa diputar dan episode yang hanya berisi klip contoh');
   same[0].episodes.push(7); same[0].latest = 7; same[0].noVideo = [7];

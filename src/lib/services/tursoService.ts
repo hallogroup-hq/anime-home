@@ -336,6 +336,18 @@ export class TursoService {
     };
   }
 
+  /** Ganti cover hanya bila nilainya masih sama dengan yang dibaca, supaya edit admin tidak tertimpa. */
+  public static async replaceCover(animeId: string, oldPoster: string | null, posterUrl: string, bannerUrl: string | null): Promise<boolean> {
+    const client = getTursoClient();
+    if (!client) throw new Error('Turso belum dikonfigurasi');
+    const res = await client.execute({
+      sql: `UPDATE anime SET poster_url = ?, banner_url = COALESCE(?, banner_url)
+            WHERE id = ? AND COALESCE(poster_url, '') = COALESCE(?, '');`,
+      args: [posterUrl, bannerUrl, animeId, oldPoster],
+    });
+    return res.rowsAffected > 0;
+  }
+
   /**
    * Simpan episode baru ke Turso Database secara live (tanpa butuh deploy).
    * Baris anime, judul, season, dan episode yang sudah ada tidak ditimpa, supaya
