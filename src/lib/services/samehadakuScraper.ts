@@ -29,6 +29,30 @@ export interface SamehadakuResolvedStream {
   iframeSrc: string;
 }
 
+const decodeEntities = (text: string): string => text
+  .replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"')
+  .replace(/&#0?39;/g, "'")
+  .replace(/&amp;/g, '&');
+
+/** Server yang iframe-nya sudah tertulis di atribut data-embed tombol pilihan server. */
+function parseEmbeddedServers(html: string): SamehadakuResolvedStream[] {
+  const streams = new Map<string, SamehadakuResolvedStream>();
+  for (const [, embed, label] of html.matchAll(/\bdata-embed="([^"]*)"[^>]*>([\s\S]*?)<\/div>/gi)) {
+    const iframeSrc = decodeEntities(embed).match(/<iframe[^>]+src=['"](https?:[^'"]+)['"]/i)?.[1];
+    if (!iframeSrc || streams.has(iframeSrc)) continue;
+    const name = label.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const quality = name.match(/1080p|720p|480p|360p/i)?.[0].toLowerCase() ?? (/4k/i.test(name) ? 'Auto' : '720p');
+    streams.set(iframeSrc, {
+      serverName: iframeSrc.includes('blogger.com') ? 'Blogger Official' : `Samehadaku ${name}`.trim(),
+      quality,
+      iframeSrc,
+    });
+  }
+  return [...streams.values()];
+}
+
 export class SamehadakuScraper {
   /**
    * HTTPS GET with timeout guard. Mengembalikan '' bila gagal atau status >= 400.
@@ -235,6 +259,9 @@ export class SamehadakuScraper {
       // 2. Fallback to HTML scraping
       const html = await this.fetch(episodeUrl, 6000);
       if (!html) return resolvedStreams;
+
+      const embedded = parseEmbeddedServers(html);
+      if (embedded.length > 0) return embedded;
 
       // Check default iframe embedded in HTML
       const defaultIframe = html.match(/<iframe[^>]+src=['"]([^'"]+)['"]/i)?.[1];

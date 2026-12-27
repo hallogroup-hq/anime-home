@@ -24,7 +24,7 @@ function assert(ok: boolean, msg: string) {
 // ---------------------------------------------------------------- situs tiruan
 const OTAKU = 'https://otakudesu.host';
 const SAME = 'https://samehadaku.casa';
-interface Series { slug: string; title: string; episodes: number[]; noVideo?: number[] }
+interface Series { slug: string; title: string; episodes: number[]; noVideo?: number[]; multiServer?: number[] }
 let otaku: Series[] = [];
 let same: (Series & { latest: number })[] = [];
 let down = false;
@@ -64,6 +64,27 @@ function page(url: URL): { status: number; body?: string; location?: string } {
     const s = same.find((x) => p.startsWith(`/${x.slug}-episode-`));
     if (s) {
       const n = Number(p.match(/episode-(\d+)/)![1]);
+      if (s.multiServer?.includes(n)) {
+        // Susunan halaman baru: iframe tiap server tersimpan di atribut data-embed
+        const servers = [
+          ['VIP HD', 'https://sametv.online/embed/abc'],
+          ['Blogspot', `https://www.blogger.com/video.g?token=${s.slug}-${n}-panjang&amp;x=1`],
+          ['VIP STREAMING', 'https://filedon.co/embed/abc'],
+          ['Mega 480p', 'https://mega.nz/embed/aaa#kunci-480'],
+          ['Mega 1080p', 'https://mega.nz/embed/bbb#kunci-1080'],
+          ['Mega 4K', 'https://mega.nz/embed/ccc#kunci-4k'],
+        ];
+        const options = servers.map(([label, src], i) => `<div id="player-option-${i + 1}"
+          class="east_player_option player-server-btn"
+          data-post="1"
+          data-nume="${i + 1}"
+          data-type="schtml"
+          data-url=""
+          data-embed="&lt;iframe src=&quot;${src}&quot; class=&quot;w-full&quot;&gt;&lt;/iframe&gt;">
+            <span>${label}
+            </span></div>`).join('');
+        return { status: 200, body: `<a href="${SAME}/anime/${s.slug}/">Serial</a>${options}<iframe src="${servers[0][1]}"></iframe>` };
+      }
       const src = s.noVideo?.includes(n) ? 'https://sametv.online/embed/abc/123' : `https://www.blogger.com/video.g?token=${s.slug}-${n}-panjang-sekali`;
       return { status: 200, body: `<a href="${SAME}/anime/${s.slug}/">Serial</a>${sidebar}<iframe src="${src}"></iframe>` };
     }
@@ -180,6 +201,16 @@ async function main() {
   same[0].episodes.push(7); same[0].latest = 7; same[0].noVideo = [7];
   const blocked = await sync();
   assert(!(await ordinals(B)).includes(7) && blocked.skipped.some((s) => s.reason.includes('sametv.online')), 'Host tidak diizinkan: tidak terbit dan host-nya dilaporkan');
+  same[0].episodes.push(8); same[0].latest = 8; same[0].multiServer = [8];
+  const samePosts = () => posts.filter((h) => h.includes('samehadaku')).length;
+  const postsBefore = samePosts();
+  const multi = await sync();
+  const servers = await q("SELECT provider_name n, provider_id i, quality_label k, embed_url u FROM stream_variants WHERE episode_id = (SELECT id FROM episodes WHERE anime_id = ? AND ordinal = 8) ORDER BY priority DESC", B);
+  assert((await ordinals(B)).includes(8) && !multi.skipped.some((s) => s.episodeNumber === 8), 'Server pertama tidak diizinkan: episode tetap terbit lewat server lain');
+  assert(servers.map((v: any) => new URL(v.u).hostname).join() === 'www.blogger.com,mega.nz,mega.nz,mega.nz', 'Hanya server yang diizinkan yang disimpan, sesuai urutan halaman');
+  assert(servers.map((v: any) => v.k).join() === '720p,480p,1080p,Auto' && servers[1].i === 'prov-mega', 'Kualitas dan penyedia tiap server benar');
+  assert(servers[0].u.endsWith('&x=1') && servers[1].u.endsWith('#kunci-480'), 'Alamat video utuh setelah entity HTML dibuka');
+  assert(samePosts() === postsBefore, 'Server di halaman tidak diminta lagi lewat AJAX');
   await client.execute("UPDATE stream_variants SET embed_url = '/embed/player?x=1' WHERE episode_id = 'ep-zzuji-kota-awan-2'");
   const repaired = await sync();
   assert(repaired.newEpisodesCount === 1 && repaired.updates[0].episodeNumber === 2, 'Episode berisi klip contoh diperbaiki dengan video asli');
