@@ -1,11 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
+import type { Client } from '@libsql/client';
+import { getTursoClient } from '../src/lib/db/tursoClient';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
 
 const LIVE_DATA_PATH = path.resolve(__dirname, '../src/lib/data/live_data.json');
+
+export interface DedupResult {
+  removedCount: number;
+  mergedVariantsCount: number;
+  movedEpisodesCount: number;
+}
 
 interface MergeRule {
   targetId: string;
@@ -247,62 +255,80 @@ export function deduplicateLiveData(): {
   return { removedCount, mergedVariantsCount, movedEpisodesCount };
 }
 
-export async function deduplicateWithTurso(): Promise<{
-  removedCount: number;
-  mergedVariantsCount: number;
-  movedEpisodesCount: number;
-}> {
-  const result = deduplicateLiveData();
+/**
+ * Gabungkan anime duplikat di Turso. Tiap duplikat diproses dalam satu transaksi:
+ * episode yang belum ada di target dipindahkan dulu, baru sisanya dihapus.
+ * Aturan yang targetnya tidak ada dilewati, dan error diteruskan ke pemanggil.
+ */
+export async function deduplicateTurso(client: Client): Promise<DedupResult> {
+  const result: DedupResult = { removedCount: 0, mergedVariantsCount: 0, movedEpisodesCount: 0 };
 
-  if (process.env.TURSO_DATABASE_URL) {
-    try {
-      const { getTursoClient } = await import('../src/lib/db/tursoClient');
-      const client = getTursoClient();
-      if (client) {
-        for (const rule of MERGE_RULES) {
-          for (const srcId of rule.sourceIds) {
-            const srcEps = await client.execute({
-              sql: 'SELECT id, ordinal FROM episodes WHERE anime_id = ?;',
-              args: [srcId],
-            });
-            const targetEps = await client.execute({
-              sql: 'SELECT id, ordinal FROM episodes WHERE anime_id = ?;',
-              args: [rule.targetId],
-            });
+  for (const rule of MERGE_RULES) {
+    const target = await client.execute({ sql: 'SELECT id FROM anime WHERE id = ?;', args: [rule.targetId] });
+    if (target.rows.length === 0) continue;
 
-            for (const sEp of srcEps.rows as any[]) {
-              const tEp = (targetEps.rows as any[]).find(t => t.ordinal === sEp.ordinal);
-              if (tEp) {
-                await client.execute({
-                  sql: 'UPDATE stream_variants SET episode_id = ? WHERE episode_id = ?;',
-                  args: [tEp.id, sEp.id],
-                });
-              }
-            }
+    for (const srcId of rule.sourceIds) {
+      const source = await client.execute({ sql: 'SELECT canonical_title, slug FROM anime WHERE id = ?;', args: [srcId] });
+      if (source.rows.length === 0) continue;
 
-            await client.execute({ sql: 'DELETE FROM episodes WHERE anime_id = ?;', args: [srcId] });
-            await client.execute({ sql: 'DELETE FROM seasons WHERE anime_id = ?;', args: [srcId] });
-            await client.execute({ sql: 'DELETE FROM anime_titles WHERE anime_id = ?;', args: [srcId] });
-            await client.execute({ sql: 'DELETE FROM anime WHERE id = ?;', args: [srcId] });
-          }
+      const title = String(source.rows[0].canonical_title);
+      const res = await client.batch([
+        {
+          sql: `UPDATE stream_variants SET episode_id = (
+                  SELECT t.id FROM episodes s JOIN episodes t ON t.ordinal = s.ordinal AND t.anime_id = ?
+                  WHERE s.id = stream_variants.episode_id LIMIT 1)
+                WHERE episode_id IN (
+                  SELECT s.id FROM episodes s WHERE s.anime_id = ?
+                  AND s.ordinal IN (SELECT ordinal FROM episodes WHERE anime_id = ?));`,
+          args: [rule.targetId, srcId, rule.targetId],
+        },
+        {
+          sql: `UPDATE episodes SET anime_id = ?, season_id = NULL
+                WHERE anime_id = ? AND ordinal NOT IN (SELECT ordinal FROM episodes WHERE anime_id = ?);`,
+          args: [rule.targetId, srcId, rule.targetId],
+        },
+        { sql: 'UPDATE anime_titles SET anime_id = ? WHERE anime_id = ?;', args: [rule.targetId, srcId] },
+        {
+          sql: `INSERT OR IGNORE INTO anime_titles (id, anime_id, locale, title, title_type, normalized_title)
+                VALUES (?, ?, 'id-ID', ?, 'alias', ?);`,
+          args: [
+            `alias-${source.rows[0].slug}`, rule.targetId, title,
+            title.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim(),
+          ],
+        },
+        { sql: 'DELETE FROM episodes WHERE anime_id = ?;', args: [srcId] },
+        { sql: 'DELETE FROM seasons WHERE anime_id = ?;', args: [srcId] },
+        { sql: 'DELETE FROM anime WHERE id = ?;', args: [srcId] },
+        {
+          sql: `UPDATE anime SET
+                  total_canonical_episodes = MAX(COALESCE(total_canonical_episodes, 0),
+                    COALESCE((SELECT MAX(ordinal) FROM episodes WHERE anime_id = ?), 0)),
+                  schedule_wib = COALESCE(?, schedule_wib)
+                WHERE id = ?;`,
+          args: [rule.targetId, rule.preferredSchedule ?? null, rule.targetId],
+        },
+      ], 'write');
 
-          if (rule.preferredSchedule) {
-            await client.execute({
-              sql: 'UPDATE anime SET schedule_wib = ? WHERE id = ?;',
-              args: [rule.preferredSchedule, rule.targetId],
-            });
-          }
-        }
-        console.log('[Deduplicate] Turso Cloud Database successfully deduplicated.');
-      }
-    } catch (err: any) {
-      console.warn('[Deduplicate] Turso sync error:', err.message);
+      result.removedCount++;
+      result.mergedVariantsCount += res[0].rowsAffected;
+      result.movedEpisodesCount += res[1].rowsAffected;
+      console.log(`[Deduplicate] ${srcId} digabung ke ${rule.targetId}`);
     }
   }
 
+  console.log(`[Deduplicate] Turso: ${result.removedCount} duplikat digabung, ${result.movedEpisodesCount} episode dipindahkan.`);
   return result;
 }
 
+/** Turso adalah sumber data utama; live_data.json hanya dipakai bila Turso tidak dikonfigurasi. */
+export async function deduplicateWithTurso(): Promise<DedupResult> {
+  const client = getTursoClient();
+  return client ? deduplicateTurso(client) : deduplicateLiveData();
+}
+
 if (require.main === module) {
-  deduplicateWithTurso().catch(console.error);
+  deduplicateWithTurso().catch((err) => {
+    console.error('[Deduplicate] Gagal:', err);
+    process.exit(1);
+  });
 }

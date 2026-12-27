@@ -336,16 +336,31 @@ export class TursoService {
     };
   }
 
+  /** Ganti cover hanya bila nilainya masih sama dengan yang dibaca, supaya edit admin tidak tertimpa. */
+  public static async replaceCover(animeId: string, oldPoster: string | null, posterUrl: string, bannerUrl: string | null): Promise<boolean> {
+    const client = getTursoClient();
+    if (!client) throw new Error('Turso belum dikonfigurasi');
+    const res = await client.execute({
+      sql: `UPDATE anime SET poster_url = ?, banner_url = COALESCE(?, banner_url)
+            WHERE id = ? AND COALESCE(poster_url, '') = COALESCE(?, '');`,
+      args: [posterUrl, bannerUrl, animeId, oldPoster],
+    });
+    return res.rowsAffected > 0;
+  }
+
   /**
-   * Simpan episode baru ke Turso Database secara live (tanpa butuh deploy)
+   * Simpan episode baru ke Turso Database secara live (tanpa butuh deploy).
+   * Baris anime, judul, season, dan episode yang sudah ada tidak ditimpa, supaya
+   * hasil edit admin tetap aman; jumlah episode hanya bisa naik.
    */
   public static async insertNewEpisodeWithVariants(
     episode: Episode,
     variants: StreamVariant[],
-    anime?: Anime & { totalCanonicalEpisodes?: number }
+    anime?: Anime,
+    season?: Season
   ): Promise<void> {
     const client = getTursoClient();
-    if (!client) return;
+    if (!client) throw new Error('Turso belum dikonfigurasi');
 
     const statements: any[] = [];
 
@@ -358,17 +373,7 @@ export class TursoService {
           banner_url, genres, season_readiness_state, total_canonical_episodes,
           schedule_wib, official_platform_name, external_free_watch_url, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          canonical_title=excluded.canonical_title,
-          slug=excluded.slug,
-          synopsis=excluded.synopsis,
-          airing_status=excluded.airing_status,
-          poster_url=excluded.poster_url,
-          banner_url=excluded.banner_url,
-          genres=excluded.genres,
-          total_canonical_episodes=excluded.total_canonical_episodes,
-          schedule_wib=excluded.schedule_wib,
-          updated_at=excluded.updated_at;`,
+        ON CONFLICT(id) DO NOTHING;`,
         args: [
           anime.id,
           anime.canonicalTitle,
@@ -397,7 +402,7 @@ export class TursoService {
       if (Array.isArray(anime.aliases)) {
         for (const al of anime.aliases) {
           statements.push({
-            sql: `INSERT OR REPLACE INTO anime_titles (id, anime_id, locale, title, title_type, normalized_title)
+            sql: `INSERT OR IGNORE INTO anime_titles (id, anime_id, locale, title, title_type, normalized_title)
                   VALUES (?, ?, ?, ?, ?, ?);`,
             args: [
               al.id || `alias-${anime.id}-${Math.random().toString(36).slice(2, 7)}`,
@@ -410,6 +415,31 @@ export class TursoService {
           });
         }
       }
+
+      // Jadwal hanya diisi bila di database masih kosong atau 'Berkala'
+      if (anime.scheduleWIB && !anime.scheduleWIB.startsWith('Berkala')) {
+        statements.push({
+          sql: `UPDATE anime SET schedule_wib = ? WHERE id = ? AND (schedule_wib IS NULL OR schedule_wib = '' OR schedule_wib LIKE 'Berkala%');`,
+          args: [anime.scheduleWIB, anime.id],
+        });
+      }
+    }
+
+    if (season) {
+      statements.push({
+        sql: `INSERT INTO seasons (
+          id, anime_id, season_number, title, year, season_period, canonical_episodes_count,
+          aired_episodes_count, verified_episodes_count, missing_episodes, readiness_state,
+          license_type, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING;`,
+        args: [
+          season.id, season.animeId, season.seasonNumber, season.title, season.year,
+          season.seasonPeriod, season.canonicalEpisodesCount, season.airedEpisodesCount,
+          season.verifiedEpisodesCount, JSON.stringify(season.missingEpisodes || []),
+          season.readinessState, season.licenseType, new Date().toISOString(),
+        ],
+      });
     }
 
     // 1. Insert Episode
@@ -421,11 +451,6 @@ export class TursoService {
         created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        title=excluded.title,
-        ordinal=excluded.ordinal,
-        display_number=excluded.display_number,
-        airing_state=excluded.airing_state,
-        subtitle_state=excluded.subtitle_state,
         watchability_state=excluded.watchability_state,
         updated_at=excluded.updated_at;`,
       args: [
@@ -482,22 +507,21 @@ export class TursoService {
       });
     }
 
-    // 3. Update total canonical episodes on anime if provided
-    if (anime && anime.totalCanonicalEpisodes) {
-      statements.push({
-        sql: `UPDATE anime SET total_canonical_episodes = MAX(COALESCE(total_canonical_episodes, 0), ?), updated_at = ? WHERE id = ?;`,
-        args: [anime.totalCanonicalEpisodes, new Date().toISOString(), anime.id],
-      });
-      statements.push({
-        sql: `UPDATE seasons SET 
-          canonical_episodes_count = MAX(COALESCE(canonical_episodes_count, 0), ?),
-          verified_episodes_count = MAX(COALESCE(verified_episodes_count, 0), ?),
-          aired_episodes_count = MAX(COALESCE(aired_episodes_count, 0), ?),
-          updated_at = ?
-          WHERE anime_id = ?;`,
-        args: [anime.totalCanonicalEpisodes, anime.totalCanonicalEpisodes, anime.totalCanonicalEpisodes, new Date().toISOString(), anime.id],
-      });
-    }
+    // 3. Naikkan jumlah episode; MAX menjaga angka tidak turun saat episode lama menyusul
+    const now = new Date().toISOString();
+    statements.push({
+      sql: `UPDATE anime SET total_canonical_episodes = MAX(COALESCE(total_canonical_episodes, 0), ?), updated_at = ? WHERE id = ?;`,
+      args: [episode.ordinal, now, episode.animeId],
+    });
+    statements.push({
+      sql: `UPDATE seasons SET
+        canonical_episodes_count = MAX(COALESCE(canonical_episodes_count, 0), ?),
+        verified_episodes_count = MAX(COALESCE(verified_episodes_count, 0), ?),
+        aired_episodes_count = MAX(COALESCE(aired_episodes_count, 0), ?),
+        updated_at = ?
+        WHERE anime_id = ?;`,
+      args: [episode.ordinal, episode.ordinal, episode.ordinal, now, episode.animeId],
+    });
 
     await client.batch(statements, 'write');
   }

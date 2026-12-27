@@ -21,3 +21,11 @@
 2. Jalankan `npm run db:migrate` untuk menerapkan perubahan skema Drizzle.
 3. Deploy branch ke staging untuk verifikasi smoke test.
 4. Promote ke production setelah validasi release checklist.
+
+## 3. Sync Anime Ongoing (Turso, tanpa deploy)
+- `npm run cron:ongoing -- --dry-run` hanya menguji; `npm run cron:ongoing` menulis ke Turso. Keduanya wajib `TURSO_DATABASE_URL` dan `TURSO_AUTH_TOKEN`.
+- Exit code 1 berarti Turso atau salah satu sumber utama bermasalah; rinciannya ada di ringkasan.
+- Daftar episode sumber dibandingkan dengan Turso. Episode lama dibatasi 300 per run, sisanya dilanjutkan run berikutnya.
+- Episode tanpa video yang bisa diputar tidak diterbitkan dan dicoba lagi pada run berikutnya.
+- Pakai satu penjadwal saja. Workflow GitHub hanya untuk run manual.
+- Jaringan yang memblokir Otakudesu atau Samehadaku tidak bisa menjalankan sync.

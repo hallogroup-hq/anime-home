@@ -2,55 +2,70 @@ import https from 'https';
 import querystring from 'querystring';
 
 const BASE_URL = 'https://otakudesu.blog';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+const TIMEOUT_MS = 12000;
 
 /**
- * Perform HTTPS GET request with browser headers
+ * Perform HTTPS GET request with browser headers.
+ * Domain sumber sering pindah, jadi redirect (termasuk yang relatif) diikuti.
  */
-export function fetchHtml(url) {
+export function fetchHtml(url, redirectsLeft = 5) {
   return new Promise((resolve, reject) => {
-    const u = new URL(url.startsWith('http') ? url : `${BASE_URL}${url}`);
+    const u = new URL(url, BASE_URL);
     const req = https.get(u.href, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'User-Agent': USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Accept-Language': 'id,en-US;q=0.9,en;q=0.8',
-        'Referer': BASE_URL
-      }
+        'Referer': `${u.origin}/`
+      },
+      timeout: TIMEOUT_MS
     }, (res) => {
-      // Handle redirects
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return resolve(fetchHtml(res.headers.location));
+        res.resume();
+        if (redirectsLeft <= 0) return reject(new Error(`Terlalu banyak redirect: ${u.href}`));
+        return resolve(fetchHtml(new URL(res.headers.location, u).href, redirectsLeft - 1));
+      }
+      if (res.statusCode >= 400) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}: ${u.href}`));
       }
       let body = '';
+      res.setEncoding('utf8');
       res.on('data', chunk => body += chunk);
       res.on('end', () => resolve(body));
+      res.on('error', reject);
     });
+    req.on('timeout', () => req.destroy(new Error(`Timeout: ${u.href}`)));
     req.on('error', reject);
   });
 }
 
 /**
- * Perform HTTPS POST request to Otakudesu admin-ajax.php
+ * Perform HTTPS POST request to Otakudesu admin-ajax.php.
+ * Dikirim ke domain halaman episodenya: POST tidak bisa ikut redirect domain lama.
  */
 export function postAjax(data, referer = BASE_URL) {
   return new Promise((resolve, reject) => {
     const postData = querystring.stringify(data);
-    const u = new URL(`${BASE_URL}/wp-admin/admin-ajax.php`);
+    const { origin, hostname } = new URL(referer, BASE_URL);
     const req = https.request({
-      hostname: u.hostname,
-      port: 443,
-      path: u.pathname,
+      hostname,
+      path: '/wp-admin/admin-ajax.php',
       method: 'POST',
       headers: {
+        'User-Agent': USER_AGENT,
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'Content-Length': Buffer.byteLength(postData),
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Origin': BASE_URL,
+        'X-Requested-With': 'XMLHttpRequest',
         'Referer': referer,
-        'X-Requested-With': 'XMLHttpRequest'
-      }
+        'Origin': origin,
+        'Content-Length': Buffer.byteLength(postData)
+      },
+      timeout: TIMEOUT_MS
     }, (res) => {
       let body = '';
+      res.setEncoding('utf8');
       res.on('data', chunk => body += chunk);
       res.on('end', () => {
         try {
@@ -59,7 +74,9 @@ export function postAjax(data, referer = BASE_URL) {
           resolve({ raw: body });
         }
       });
+      res.on('error', reject);
     });
+    req.on('timeout', () => req.destroy(new Error('Timeout: admin-ajax')));
     req.on('error', reject);
     req.write(postData);
     req.end();
@@ -114,12 +131,13 @@ export async function getAnimeDetails(animeUrlOrSlug) {
   }
 
   // Episodes List
-  const epRegex = /<a href=['"](https:\/\/otakudesu\.blog\/episode\/[^'"]+)['"][^>]*>([^<]+)<\/a>(?:[\s\S]*?<span class=['"]zee-date['"][^>]*>([^<]+)<\/span>)?/gi;
+  // Domain sengaja tidak dikunci: situs ini sudah pindah dari .blog ke .host.
+  const epRegex = /<a href=['"]([^'"]*\/episode\/[^'"]+)['"][^>]*>([^<]+)<\/a>(?:\s*<\/span>\s*<span class=['"]zee(?:br|-date)['"][^>]*>([^<]+)<\/span>)?/gi;
   const episodes = [];
   while ((m = epRegex.exec(html)) !== null) {
     episodes.push({
       title: m[2].trim(),
-      url: m[1].trim(),
+      url: new URL(m[1].trim(), url).href,
       date: m[3] ? m[3].trim() : null
     });
   }

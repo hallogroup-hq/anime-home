@@ -1,10 +1,13 @@
-name: 🔄 Ongoing Anime 2-Hour Auto-Sync (Database Only)
+name: 🔄 Ongoing Anime Sync Manual (Database Only)
 
 on:
-  schedule:
-    # Run every 2 hours UTC (adjusted for continuous ongoing tracking)
-    - cron: '0 */2 * * *'
-  workflow_dispatch: # Allows manual trigger anytime from GitHub Actions tab
+  # Tanpa jadwal: hanya boleh ada satu penjadwal supaya tidak menulis bersamaan.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Uji saja, tidak menulis ke Turso
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -29,7 +32,7 @@ jobs:
         run: npm ci
 
       - name: Run Ongoing Dual-Engine Sync Pipeline (Direct to Turso Cloud)
-        run: npm run cron:ongoing
+        run: npm run cron:ongoing -- ${{ inputs.dry_run && '--dry-run' || '' }}
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}

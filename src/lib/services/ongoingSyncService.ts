@@ -2,11 +2,17 @@ import fs from 'fs';
 import path from 'path';
 import { db } from '@/lib/services/store';
 import { Anime, Episode, Season, StreamVariant } from '@/types';
-import { getOngoingAnime, getAnimeDetails, getEpisodeStreams } from '@/lib/services/otakudesuScraper.mjs';
+import { getOngoingAnime, getAnimeDetails, getEpisodeStreams, searchAnime } from '@/lib/services/otakudesuScraper.mjs';
 import { SamehadakuScraper } from '@/lib/services/samehadakuScraper';
 import { NontonAnimeIDScraper } from '@/lib/services/nontonanimeidScraper';
+import { isAllowedStreamHost } from '@/lib/services/streamSecurity';
+import { TursoService } from '@/lib/services/tursoService';
+import { getTursoClient } from '@/lib/db/tursoClient';
+import { findAniListCovers, isSourceSiteCover } from '@/lib/services/coverService';
 
 const LIVE_DATA_PATH = path.resolve('src/lib/data/live_data.json');
+
+type SourceName = 'Samehadaku' | 'Otakudesu' | 'NontonAnimeID';
 
 export interface SyncUpdateItem {
   animeId: string;
@@ -16,19 +22,98 @@ export interface SyncUpdateItem {
   displayNumber: string;
   episodeTitle: string;
   sourceUrl: string;
-  sourceName: 'Samehadaku' | 'Otakudesu' | 'DualSource' | 'NontonAnimeID';
+  sourceName: SourceName | 'DualSource';
   variantsAdded: number;
   providers: string[];
 }
 
 export interface OngoingSyncReport {
   timestamp: string;
-  status: 'success' | 'no_updates' | 'error';
+  /** partial = sebagian tersimpan, tetapi ada sumber utama atau penyimpanan yang gagal */
+  status: 'success' | 'no_updates' | 'partial' | 'error';
   checkedAnimeCount: number;
   newAnimeCount: number;
   newEpisodesCount: number;
   updates: SyncUpdateItem[];
+  /** Episode yang tidak diterbitkan karena belum ada video yang bisa diputar */
+  skipped: { animeTitle: string; episodeNumber: number; reason: string }[];
+  /** Masalah yang membuat status menjadi partial atau error */
+  failures: string[];
+  warnings: string[];
+  coversUpdated: { animeTitle: string; matchedTitle: string }[];
+  /** Cover masih dari situs sumber karena judulnya tidak ada yang sama persis di AniList */
+  coversUnmatched: string[];
+  /** Episode yang belum sempat diproses dan dilanjutkan pada run berikutnya */
+  remainingBackfill: number;
   message: string;
+}
+
+interface SyncOptions {
+  dryRun?: boolean;
+  /** Batas episode lama per run, supaya satu serial panjang tidak menahan sync */
+  maxBackfill?: number;
+}
+
+interface ScrapedStream {
+  key: string;
+  providerId: string;
+  providerName: string;
+  quality: string;
+  url: string;
+  priority: number;
+}
+
+interface EpisodeCandidate {
+  source: SourceName;
+  url: string;
+  title?: string;
+  airedAt?: string;
+  load: () => Promise<ScrapedStream[]>;
+}
+
+interface EpisodeJob {
+  anime: Anime;
+  isNew: boolean;
+  ordinal: number;
+  isLatest: boolean;
+  candidates: EpisodeCandidate[];
+}
+
+const DEFAULT_MAX_BACKFILL = 300;
+const CONCURRENCY = 3;
+const MONTHS = ['januari', 'februari', 'maret', 'april', 'mei', 'juni', 'juli', 'agustus', 'september', 'oktober', 'november', 'desember'];
+
+/** Player cadangan Alpha/Beta hanya memutar klip contoh, jadi tidak dihitung sebagai video asli. */
+function isPlayable(url: string): boolean {
+  return url.startsWith('https://') && isAllowedStreamHost(url) && !new URL(url).hostname.endsWith('nontonanimeid.boats');
+}
+
+/** Hasil scraping YouTube adalah trailer, bukan episode. */
+function isEpisodeStream(url: string): boolean {
+  return isPlayable(url) && !/(^|\.)(youtube(-nocookie)?\.com|youtu\.be)$/.test(new URL(url).hostname);
+}
+
+/** Nomor episode bulat. Judul tanpa nomor, "12.5", atau "1-12" menghasilkan null. */
+function parseEpisodeNumber(text: unknown): number | null {
+  const m = String(text ?? '').match(/(?:^\s*|episode\s*)(\d+)(?!\d|[.,]\d|\s*[-\u2013]\s*\d)/i);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+function parseIndonesianDate(text?: string | null): string | undefined {
+  const m = text?.match(/(\d{1,2})\s+([a-z]+)\s*,?\s*(\d{4})/i);
+  const month = m ? MONTHS.indexOf(m[2].toLowerCase()) : -1;
+  return m && month >= 0 ? new Date(Date.UTC(Number(m[3]), month, Number(m[1]))).toISOString() : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await fn(items[next++]);
+  }));
 }
 
 function slugify(text: string): string {
@@ -103,9 +188,8 @@ export class OngoingSyncService {
     epNum: number,
     scheduleDay: string,
     synopsisText?: string,
-    genresList?: string[],
-    dryRun?: boolean
-  ): { anime: Anime; isNew: boolean } {
+    genresList?: string[]
+  ): { anime: Anime; isNew: boolean; isFuzzy: boolean } {
     const timestamp = new Date().toISOString();
     const cleanRaw = unescapeHtml(rawTitle).trim();
     const normTitle = cleanRaw.toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -145,8 +229,12 @@ export class OngoingSyncService {
       return false;
     });
 
-    // 2. Base title and season match (ignoring spacing, symbol variations, and season phrasing)
-    if (!matched) {
+    // 2. Base title and season match (ignoring spacing, symbol variations, and season phrasing).
+    // Kecocokan sebagian judul (3) bisa salah serial, jadi ditandai fuzzy oleh pemanggil.
+    let isFuzzy = false;
+    for (const allowPartial of [false, true]) {
+      if (matched) break;
+      isFuzzy = allowPartial;
       matched = allAnime.find(a => {
         if (a.id === 'anime-sbr') return false;
         const cleanA = unescapeHtml(a.canonicalTitle);
@@ -160,7 +248,7 @@ export class OngoingSyncService {
         const aBaseSpaceless = getSpacelessBase(cleanA);
         if (rawBaseSpaceless && aBaseSpaceless) {
           if (rawBaseSpaceless === aBaseSpaceless) return true;
-          if (rawBaseSpaceless.length > 6 && aBaseSpaceless.length > 6) {
+          if (allowPartial && rawBaseSpaceless.length > 6 && aBaseSpaceless.length > 6) {
             if (rawBaseSpaceless.includes(aBaseSpaceless) || aBaseSpaceless.includes(rawBaseSpaceless)) {
               return true;
             }
@@ -176,7 +264,7 @@ export class OngoingSyncService {
           const alBaseSpaceless = getSpacelessBase(cleanAl);
           if (rawBaseSpaceless && alBaseSpaceless) {
             if (rawBaseSpaceless === alBaseSpaceless) return true;
-            if (rawBaseSpaceless.length > 6 && alBaseSpaceless.length > 6) {
+            if (allowPartial && rawBaseSpaceless.length > 6 && alBaseSpaceless.length > 6) {
               if (rawBaseSpaceless.includes(alBaseSpaceless) || alBaseSpaceless.includes(rawBaseSpaceless)) {
                 return true;
               }
@@ -192,7 +280,7 @@ export class OngoingSyncService {
       // Update schedule to specific day if currently 'Berkala'
       if (scheduleDay && scheduleDay !== 'Berkala' && matched.airingStatus === 'airing') {
         const currentDay = matched.scheduleWIB?.split(',')[0]?.trim();
-        if (!currentDay || currentDay === 'Berkala' || currentDay !== scheduleDay) {
+        if (!currentDay || currentDay === 'Berkala') {
           matched.scheduleWIB = `${scheduleDay}, 19:00 WIB`;
         }
       }
@@ -214,7 +302,7 @@ export class OngoingSyncService {
         });
       }
 
-      return { anime: matched, isNew: false };
+      return { anime: matched, isNew: false, isFuzzy };
     }
 
     // Auto-create new anime
@@ -228,7 +316,7 @@ export class OngoingSyncService {
       mediaType: 'TV',
       synopsis: synopsisText || `Serial anime ${rawTitle} subtitle Indonesia. Tayang berkala dengan update episode terbaru di Anime Home.`,
       firstAirDate: new Date().toISOString().split('T')[0],
-      year: 2026,
+      year: new Date().getUTCFullYear(),
       seasonPeriod: 'Fall',
       maturityRating: 'PG-13',
       airingStatus: 'airing',
@@ -253,798 +341,437 @@ export class OngoingSyncService {
       updatedAt: timestamp,
     };
 
-    const seasonMatch = rawTitle.match(/season\s*(\d+)/i) || rawTitle.match(/s(\d+)/i);
-    const seasonNum = seasonMatch ? parseInt(seasonMatch[1]) : 1;
+    (db as any).anime.unshift(newAnime);
+    return { anime: newAnime, isNew: true, isFuzzy: false };
+  }
 
-    const newSeason: Season = {
-      id: `season-${baseSlug}-s${seasonNum}`,
-      animeId,
-      seasonNumber: seasonNum,
-      title: rawTitle,
-      year: 2026,
-      seasonPeriod: 'Fall',
-      canonicalEpisodesCount: epNum,
-      airedEpisodesCount: epNum,
-      verifiedEpisodesCount: epNum,
+  private static buildSeason(anime: Anime, ordinal: number, timestamp: string): Season {
+    const seasonNumber = extractSeason(anime.canonicalTitle) || 1;
+    return {
+      id: `season-${anime.slug}-s${seasonNumber}`,
+      animeId: anime.id,
+      seasonNumber,
+      title: anime.canonicalTitle,
+      year: anime.year || new Date().getUTCFullYear(),
+      seasonPeriod: anime.seasonPeriod || 'Fall',
+      canonicalEpisodesCount: ordinal,
+      airedEpisodesCount: ordinal,
+      verifiedEpisodesCount: ordinal,
       missingEpisodes: [],
       readinessState: 'READY_ONGOING',
       licenseType: 'free_embed',
       updatedAt: timestamp,
     };
+  }
 
-    if (!dryRun) {
-      (db as any).anime.unshift(newAnime);
-      if (!Array.isArray((db as any).seasons)) (db as any).seasons = [];
-      (db as any).seasons.push(newSeason);
+  private static hasPlayableStream(episodeId: string): boolean {
+    return db.getVariantsByEpisodeId(episodeId).some((v: StreamVariant) => isPlayable(v.embedUrl));
+  }
 
-      // Auto-fetch Karakter & Seiyuu dari AniList ke Turso
-      import('./characterService').then(({ CharacterService }) => {
-        CharacterService.getOrFetchCharacters(newAnime.id, newAnime.canonicalTitle).catch(() => {});
-      }).catch(() => {});
+  private static async loadSamehadakuStreams(url: string): Promise<ScrapedStream[]> {
+    const streams = await SamehadakuScraper.getEpisodeStreams(url);
+    return streams.map((s, idx) => ({
+      key: `sh-${idx}`,
+      providerId: s.serverName.toLowerCase().includes('mega') ? 'prov-mega' : 'prov-blogger',
+      providerName: s.serverName,
+      quality: s.quality || '720p',
+      url: s.iframeSrc,
+      priority: 15 - idx,
+    }));
+  }
+
+  private static async loadOtakudesuStreams(url: string): Promise<ScrapedStream[]> {
+    const info: any = await getEpisodeStreams(url, { resolveAllMirrors: true });
+    const mirrors: any[] = [...(info.resolvedStreams || [])];
+    if (info.defaultStreamUrl) mirrors.push({ server: 'default', iframeSrc: info.defaultStreamUrl });
+
+    const streams = new Map<string, ScrapedStream>();
+    for (const s of mirrors) {
+      const src: string = s.iframeSrc || '';
+      if (!src || src.includes('/maintenance')) continue;
+      let stream: ScrapedStream | null = null;
+      if (s.server === 'vidhide' || src.includes('vidhide')) {
+        const quality = s.quality || '720p';
+        stream = { key: `otaku-vidhide-${quality}`, providerId: 'prov-vidhide', providerName: `Vidhide High-Speed ${quality}`, quality, url: src, priority: 20 };
+      } else if (s.server === 'mega' || src.includes('mega.nz')) {
+        const quality = s.quality || '720p';
+        stream = { key: `otaku-mega-${quality}`, providerId: 'prov-mega', providerName: `Mega Cloud Player ${quality}`, quality, url: src, priority: 18 };
+      } else if (s.server === 'blogs' || src.includes('blogger.com')) {
+        const quality = s.quality || '480p';
+        stream = { key: `otaku-blogs-${quality}`, providerId: 'prov-blogger', providerName: `Google Blogger CDN ${quality}`, quality, url: src, priority: 19 };
+      } else if (src.includes('desustream.')) {
+        stream = { key: 'otaku-desu', providerId: 'prov-desu', providerName: 'DesuStream Fast CDN', quality: '480p', url: src, priority: 15 };
+      }
+      if (stream && !streams.has(stream.key)) streams.set(stream.key, stream);
     }
+    return [...streams.values()];
+  }
 
-    return { anime: newAnime, isNew: true };
+  private static async loadNontonStreams(url: string): Promise<ScrapedStream[]> {
+    const streams = await NontonAnimeIDScraper.getEpisodeStreams(url);
+    return streams.map((s, idx) => ({
+      key: `na-${idx}`,
+      providerId: s.providerId,
+      providerName: s.providerName,
+      quality: s.quality,
+      url: s.iframeSrc,
+      priority: s.priority,
+    }));
+  }
+
+  /** Episode lengkap dari Otakudesu, hanya bila judul dan season-nya sama persis. */
+  private static async findOtakudesuEpisodes(title: string): Promise<any[]> {
+    const results: any[] = await searchAnime(title).catch(() => []);
+    const match = results.find((r) =>
+      getSpacelessBase(r.title) === getSpacelessBase(title) &&
+      (extractSeason(r.title) || 1) === (extractSeason(title) || 1)
+    );
+    if (!match) return [];
+    const details: any = await getAnimeDetails(match.url).catch(() => ({}));
+    return details.episodes || [];
   }
 
   /**
-   * Run the ongoing anime synchronization pipeline.
-   * Scrapes both Samehadaku and Otakudesu.
-   * Ingests brand-new ongoing anime AND newly released episodes.
+   * Cari video, simpan ke Turso, lalu perbarui store.
+   * Episode tanpa video asli tidak diterbitkan dan dicoba lagi pada run berikutnya.
    */
-  public static async syncOngoingAnime(options: { dryRun?: boolean } = {}): Promise<OngoingSyncReport> {
-    const timestamp = new Date().toISOString();
-    console.log(`[OngoingSyncService] Starting Dual-Engine (Samehadaku + Otakudesu) sync at ${timestamp}...`);
-
-    // 1. Preload latest state from live_data.json if exists
-    if (fs.existsSync(LIVE_DATA_PATH)) {
-      try {
-        const liveData = JSON.parse(fs.readFileSync(LIVE_DATA_PATH, 'utf8'));
-        if (Array.isArray(liveData.anime) && liveData.anime.length >= (db as any).anime.length) {
-          (db as any).anime = liveData.anime;
-        }
-        if (Array.isArray(liveData.seasons) && liveData.seasons.length >= ((db as any).seasons || []).length) {
-          (db as any).seasons = liveData.seasons;
-        }
-        if (Array.isArray(liveData.episodes) && liveData.episodes.length >= (db as any).episodes.length) {
-          (db as any).episodes = liveData.episodes;
-        }
-        if (Array.isArray(liveData.variants) && liveData.variants.length >= (db as any).variants.length) {
-          (db as any).variants = liveData.variants;
-        }
-      } catch (err: any) {
-        console.warn('[OngoingSyncService] Could not preload live_data.json:', err.message);
-      }
-    }
-
-    const updates: SyncUpdateItem[] = [];
-    let checkedCount = 0;
-    let newAnimeCount = 0;
-
+  private static async processJob(
+    job: EpisodeJob,
+    report: OngoingSyncReport,
+    options: SyncOptions
+  ): Promise<void> {
+    const { anime, ordinal, isLatest } = job;
+    const { timestamp } = report;
     try {
-      // 2. Fetch live data from Triple-Engine sources (Samehadaku, Otakudesu, NontonAnimeID)
-      console.log('[OngoingSyncService] Fetching latest releases from Samehadaku API...');
-      const samehadaReleases = await SamehadakuScraper.getLatestReleases().catch(err => {
-        console.warn('[OngoingSyncService] Samehadaku fetch warning:', err.message);
-        return [];
-      });
-      console.log(`[OngoingSyncService] Found ${samehadaReleases.length} latest releases on Samehadaku.`);
+      const siblings = db.getEpisodesByAnimeId(anime.id);
+      const existing = siblings.find((e) => e.ordinal === ordinal);
 
-      console.log('[OngoingSyncService] Fetching ongoing anime list from Otakudesu...');
-      const otakuOngoing = await getOngoingAnime().catch(err => {
-        console.warn('[OngoingSyncService] Otakudesu fetch warning:', err.message);
-        return [];
-      });
-      console.log(`[OngoingSyncService] Found ${otakuOngoing.length} ongoing anime on Otakudesu.`);
-
-      console.log('[OngoingSyncService] Fetching latest releases from NontonAnimeID...');
-      const nontonanimeReleases = await NontonAnimeIDScraper.getLatestReleases().catch(err => {
-        console.warn('[OngoingSyncService] NontonAnimeID fetch warning:', err.message);
-        return [];
-      });
-      console.log(`[OngoingSyncService] Found ${nontonanimeReleases.length} latest releases on NontonAnimeID.`);
-
-      checkedCount = samehadaReleases.length + otakuOngoing.length + nontonanimeReleases.length;
-
-      // -------------------------------------------------------------
-      // PASS A: Process Samehadaku Releases
-      // -------------------------------------------------------------
-      for (const item of samehadaReleases) {
+      const streams: ScrapedStream[] = [];
+      const rejectedHosts = new Set<string>();
+      let used: EpisodeCandidate | undefined;
+      const errors: string[] = [];
+      for (const candidate of job.candidates) {
+        // Episode lama cukup satu sumber; episode terbaru memakai semua sumber
+        if (used && !isLatest) break;
         try {
-          const rawTitle = (item.series_title || item.title || '').trim();
-          if (!rawTitle) continue;
-          const epNum = parseInt(item.data?.episode || item.episode || '1') || 1;
-          const thumb = item.thumb || item.img || '';
-          const epUrl = item.data?.url || item.url || '';
-
-          const { anime, isNew } = this.getOrCreateAnime(
-            rawTitle,
-            thumb,
-            epNum,
-            'Berkala',
-            undefined,
-            undefined,
-            options.dryRun
-          );
-
-          if (isNew) {
-            newAnimeCount++;
+          const loaded = await candidate.load();
+          const playable = loaded.filter((s) => isEpisodeStream(s.url));
+          loaded.filter((s) => !isEpisodeStream(s.url)).forEach((s) => {
+            try { rejectedHosts.add(new URL(s.url).hostname); } catch { rejectedHosts.add('url tidak valid'); }
+          });
+          if (playable.length > 0) {
+            used = used || candidate;
+            streams.push(...playable);
           }
-
-          // Check if episode already exists
-          const existingEps = db.getEpisodesByAnimeId(anime.id);
-          const hasEp = existingEps.some(e => e.ordinal === epNum);
-
-          if (!hasEp) {
-            console.log(`[OngoingSyncService] Ingesting Episode ${epNum} for "${anime.canonicalTitle}" from Samehadaku...`);
-            const displayNumber = epNum < 10 ? `0${epNum}` : `${epNum}`;
-            const isAoT = anime.id.startsWith('anime-aot-');
-            const episodeId = isAoT
-              ? `ep-${anime.id.replace('anime-', '')}-${epNum}`
-              : (anime.id.startsWith('anime-')
-                  ? `ep-${anime.id.slice(6)}-${epNum}`
-                  : `ep-${anime.id}-${epNum}`);
-
-            const newEpisode: Episode = {
-              id: episodeId,
-              animeId: anime.id,
-              ordinal: epNum,
-              displayNumber,
-              episodeType: 'standard',
-              title: item.title || `${anime.canonicalTitle} Episode ${displayNumber}`,
-              durationMinutes: 24,
-              publishState: 'published',
-              airedAt: timestamp,
-              airingState: 'aired',
-              subtitleState: 'available',
-              watchabilityState: 'eligible_verified',
-            };
-
-            // Resolve streams from Samehadaku
-            const samehadaStreams = epUrl ? await SamehadakuScraper.getEpisodeStreams(epUrl) : [];
-            const newVariants: StreamVariant[] = [];
-            const providersUsed: string[] = [];
-
-            // Add Samehadaku streams
-            for (let idx = 0; idx < samehadaStreams.length; idx++) {
-              const s = samehadaStreams[idx];
-              newVariants.push({
-                id: `var-${episodeId}-sh-${idx}`,
-                episodeId,
-                providerId: s.serverName.toLowerCase().includes('mega') ? 'prov-mega' : 'prov-blogger',
-                providerName: s.serverName,
-                qualityLabel: (s.quality as any) || '720p',
-                sourceRef: `${anime.id}-ep-${epNum}-sh-${idx}`,
-                embedUrl: s.iframeSrc,
-                audioLocale: 'ja-JP',
-                subtitleLocale: 'id-ID',
-                priority: 15 - idx,
-                verificationState: 'verified',
-                moderationState: 'approved',
-                lastCheckedAt: timestamp,
-              });
-              providersUsed.push(s.serverName);
-            }
-
-            // Always add in-app Failover Players (Server Alpha & Beta)
-            newVariants.push({
-              id: `var-${episodeId}-alpha-720`,
-              episodeId,
-              providerId: 'prov-alpha',
-              providerName: 'Server Alpha (Direct Cloud)',
-              qualityLabel: '720p',
-              sourceRef: `${anime.id}-ep-${epNum}-alpha-720p`,
-              embedUrl: `/embed/player?title=${encodeURIComponent(anime.canonicalTitle)}&ep=${epNum}&server=Server%20Alpha&quality=720p`,
-              audioLocale: 'ja-JP',
-              subtitleLocale: 'id-ID',
-              priority: 11,
-              verificationState: 'verified',
-              moderationState: 'approved',
-              lastCheckedAt: timestamp,
-            });
-            providersUsed.push('Server Alpha');
-
-            newVariants.push({
-              id: `var-${episodeId}-beta-1080`,
-              episodeId,
-              providerId: 'prov-beta',
-              providerName: 'Server Beta (FastStream)',
-              qualityLabel: '1080p',
-              sourceRef: `${anime.id}-ep-${epNum}-beta-1080p`,
-              embedUrl: `/embed/player?title=${encodeURIComponent(anime.canonicalTitle)}&ep=${epNum}&server=Server%20Beta&quality=1080p`,
-              audioLocale: 'ja-JP',
-              subtitleLocale: 'id-ID',
-              priority: 14,
-              verificationState: 'verified',
-              moderationState: 'approved',
-              lastCheckedAt: timestamp,
-            });
-            providersUsed.push('Server Beta');
-
-            if (!options.dryRun) {
-              (db as any).episodes.push(newEpisode);
-              for (const v of newVariants) {
-                (db as any).variants.push(v);
-              }
-
-              if (!anime.totalCanonicalEpisodes || anime.totalCanonicalEpisodes < epNum) {
-                anime.totalCanonicalEpisodes = epNum;
-              }
-
-              let season = db.getSeasonByAnimeId(anime.id);
-              if (season) {
-                season.verifiedEpisodesCount = Math.max(season.verifiedEpisodesCount, epNum);
-                season.canonicalEpisodesCount = Math.max(season.canonicalEpisodesCount, epNum);
-              } else {
-                const sNum = extractSeason(anime.canonicalTitle) || 1;
-                const newSeason: Season = {
-                  id: `season-${anime.slug}-s${sNum}`,
-                  animeId: anime.id,
-                  seasonNumber: sNum,
-                  title: anime.canonicalTitle,
-                  year: anime.year || 2026,
-                  seasonPeriod: anime.seasonPeriod || 'Fall',
-                  canonicalEpisodesCount: epNum,
-                  airedEpisodesCount: epNum,
-                  verifiedEpisodesCount: epNum,
-                  missingEpisodes: [],
-                  readinessState: 'READY_ONGOING',
-                  licenseType: 'free_embed',
-                  updatedAt: timestamp,
-                };
-                if (!Array.isArray((db as any).seasons)) (db as any).seasons = [];
-                (db as any).seasons.push(newSeason);
-              }
-            }
-
-            updates.push({
-              animeId: anime.id,
-              animeTitle: anime.canonicalTitle,
-              isNewAnime: isNew,
-              episodeNumber: epNum,
-              displayNumber,
-              episodeTitle: newEpisode.title,
-              sourceUrl: epUrl || item.url || '',
-              sourceName: 'Samehadaku',
-              variantsAdded: newVariants.length,
-              providers: providersUsed,
-            });
-          }
-        } catch (err: any) {
-          console.warn(`[OngoingSyncService] Error processing Samehadaku item ${item.series_title || item.title}:`, err.message);
+        } catch (err) {
+          errors.push(`${candidate.source}: ${errorMessage(err)}`);
         }
       }
 
-      // -------------------------------------------------------------
-      // PASS B: Process Otakudesu Ongoing Anime
-      // -------------------------------------------------------------
-      for (const ongoingItem of otakuOngoing) {
-        try {
-          const rawTitle = ongoingItem.title.trim();
-          const epMatch = ongoingItem.latestEpisode.match(/Episode\s*(\d+)/i);
-          const remoteEpNumber = epMatch ? parseInt(epMatch[1]) : 1;
-
-          // Fetch details for metadata
-          const details: any = await getAnimeDetails(ongoingItem.url).catch(() => ({}));
-
-          const { anime, isNew } = this.getOrCreateAnime(
-            rawTitle,
-            (details as any).posterUrl || ongoingItem.posterUrl,
-            remoteEpNumber,
-            ongoingItem.releaseDay || 'Minggu',
-            (details as any).synopsis,
-            (details as any).genres,
-            options.dryRun
-          );
-
-          if (isNew) {
-            newAnimeCount++;
-          }
-
-          // Check current episodes in database
-          const existingEps = db.getEpisodesByAnimeId(anime.id);
-          const existingEpNumbers = new Set(existingEps.map(e => e.ordinal));
-          const episodeList: any[] = details.episodes || [];
-
-          for (const epInfo of episodeList) {
-            const epNumMatch = epInfo.title.match(/Episode\s*(\d+)/i);
-            const epNum = epNumMatch ? parseInt(epNumMatch[1]) : 1;
-
-            const existingEp = existingEps.find(e => e.ordinal === epNum);
-            if (existingEp) {
-              const existingVariants = db.getVariantsByEpisodeId(existingEp.id);
-              const hasOtakuVariants = existingVariants.some((v: StreamVariant) => v.id.includes('-otaku-') || v.providerId === 'prov-vidhide');
-              if (hasOtakuVariants) {
-                continue; // Episode already has Otakudesu variants
-              }
-            }
-
-            console.log(`[OngoingSyncService] Ingesting Episode ${epNum} for "${anime.canonicalTitle}" from Otakudesu...`);
-
-            const streamInfo: any = await getEpisodeStreams(epInfo.url, { resolveAllMirrors: true }).catch(() => ({}));
-            const resolvedList: any[] = (streamInfo.resolvedStreams || []).filter(
-              (s: any) => s.iframeSrc && !s.iframeSrc.includes('/maintenance')
-            );
-
-            const displayNumber = epNum < 10 ? `0${epNum}` : `${epNum}`;
-            const isAoT = anime.id.startsWith('anime-aot-');
-            const episodeId = existingEp ? existingEp.id : (isAoT
-              ? `ep-${anime.id.replace('anime-', '')}-${epNum}`
-              : (anime.id.startsWith('anime-')
-                  ? `ep-${anime.id.slice(6)}-${epNum}`
-                  : `ep-${anime.id}-${epNum}`));
-
-            const newEpisode: Episode = existingEp || {
-              id: episodeId,
-              animeId: anime.id,
-              ordinal: epNum,
-              displayNumber,
-              episodeType: 'standard',
-              title: epInfo.title || `${anime.canonicalTitle} Episode ${displayNumber}`,
-              durationMinutes: 24,
-              publishState: 'published',
-              airedAt: timestamp,
-              airingState: 'aired',
-              subtitleState: 'available',
-              watchabilityState: 'eligible_verified',
-            };
-
-            const newVariants: StreamVariant[] = [];
-            const providersUsed: string[] = [];
-
-            // Multi-resolution Otakudesu mirrors
-            for (const s of resolvedList) {
-              if (s.server === 'vidhide' || s.iframeSrc?.includes('vidhide') || s.iframeSrc?.includes('odvidhide')) {
-                const q = (s.quality || '720p') as any;
-                newVariants.push({
-                  id: `var-${episodeId}-otaku-vidhide-${q}`,
-                  episodeId,
-                  providerId: 'prov-vidhide',
-                  providerName: `Vidhide High-Speed ${q}`,
-                  qualityLabel: q,
-                  sourceRef: `${anime.id}-ep-${epNum}-otaku-vidhide-${q}`,
-                  embedUrl: s.iframeSrc,
-                  audioLocale: 'ja-JP',
-                  subtitleLocale: 'id-ID',
-                  priority: 20,
-                  verificationState: 'verified',
-                  moderationState: 'approved',
-                  lastCheckedAt: timestamp,
-                });
-                if (!providersUsed.includes('Vidhide')) providersUsed.push('Vidhide');
-              } else if (s.server === 'mega' || s.iframeSrc?.includes('mega.nz')) {
-                const q = (s.quality || '720p') as any;
-                newVariants.push({
-                  id: `var-${episodeId}-otaku-mega-${q}`,
-                  episodeId,
-                  providerId: 'prov-mega',
-                  providerName: `Mega Cloud Player ${q}`,
-                  qualityLabel: q,
-                  sourceRef: `${anime.id}-ep-${epNum}-otaku-mega-${q}`,
-                  embedUrl: s.iframeSrc,
-                  audioLocale: 'ja-JP',
-                  subtitleLocale: 'id-ID',
-                  priority: 18,
-                  verificationState: 'verified',
-                  moderationState: 'approved',
-                  lastCheckedAt: timestamp,
-                });
-                if (!providersUsed.includes('Mega Cloud')) providersUsed.push('Mega Cloud');
-              } else if (s.server === 'blogs' || s.iframeSrc?.includes('blogger.com')) {
-                const q = (s.quality || '480p') as any;
-                newVariants.push({
-                  id: `var-${episodeId}-otaku-blogs-${q}`,
-                  episodeId,
-                  providerId: 'prov-blogger',
-                  providerName: `Google Blogger CDN ${q}`,
-                  qualityLabel: q,
-                  sourceRef: `${anime.id}-ep-${epNum}-otaku-blogs-${q}`,
-                  embedUrl: s.iframeSrc,
-                  audioLocale: 'ja-JP',
-                  subtitleLocale: 'id-ID',
-                  priority: 19,
-                  verificationState: 'verified',
-                  moderationState: 'approved',
-                  lastCheckedAt: timestamp,
-                });
-                if (!providersUsed.includes('Blogger CDN')) providersUsed.push('Blogger CDN');
-              } else if (s.iframeSrc?.includes('desustream.net')) {
-                newVariants.push({
-                  id: `var-${episodeId}-otaku-desu`,
-                  episodeId,
-                  providerId: 'prov-desu',
-                  providerName: 'DesuStream Fast CDN',
-                  qualityLabel: '480p',
-                  sourceRef: `${anime.id}-ep-${epNum}-otaku-desu`,
-                  embedUrl: s.iframeSrc,
-                  audioLocale: 'ja-JP',
-                  subtitleLocale: 'id-ID',
-                  priority: 15,
-                  verificationState: 'verified',
-                  moderationState: 'approved',
-                  lastCheckedAt: timestamp,
-                });
-                if (!providersUsed.includes('DesuStream')) providersUsed.push('DesuStream');
-              }
-            }
-
-            // In-app Failover Players
-            newVariants.push({
-              id: `var-${episodeId}-alpha-720`,
-              episodeId,
-              providerId: 'prov-alpha',
-              providerName: 'Server Alpha (Direct Cloud)',
-              qualityLabel: '720p',
-              sourceRef: `${anime.id}-ep-${epNum}-alpha-720p`,
-              embedUrl: `/embed/player?title=${encodeURIComponent(anime.canonicalTitle)}&ep=${epNum}&server=Server%20Alpha&quality=720p`,
-              audioLocale: 'ja-JP',
-              subtitleLocale: 'id-ID',
-              priority: 11,
-              verificationState: 'verified',
-              moderationState: 'approved',
-              lastCheckedAt: timestamp,
-            });
-            providersUsed.push('Server Alpha');
-
-            newVariants.push({
-              id: `var-${episodeId}-beta-1080`,
-              episodeId,
-              providerId: 'prov-beta',
-              providerName: 'Server Beta (FastStream)',
-              qualityLabel: '1080p',
-              sourceRef: `${anime.id}-ep-${epNum}-beta-1080p`,
-              embedUrl: `/embed/player?title=${encodeURIComponent(anime.canonicalTitle)}&ep=${epNum}&server=Server%20Beta&quality=1080p`,
-              audioLocale: 'ja-JP',
-              subtitleLocale: 'id-ID',
-              priority: 10,
-              verificationState: 'verified',
-              moderationState: 'approved',
-              lastCheckedAt: timestamp,
-            });
-            providersUsed.push('Server Beta');
-
-            if (!options.dryRun) {
-              if (!existingEp) {
-                (db as any).episodes.push(newEpisode);
-              }
-              for (const v of newVariants) {
-                (db as any).variants.push(v);
-              }
-
-              if (!anime.totalCanonicalEpisodes || anime.totalCanonicalEpisodes < epNum) {
-                anime.totalCanonicalEpisodes = epNum;
-              }
-
-              let season = db.getSeasonByAnimeId(anime.id);
-              if (season) {
-                season.verifiedEpisodesCount = Math.max(season.verifiedEpisodesCount, epNum);
-                season.canonicalEpisodesCount = Math.max(season.canonicalEpisodesCount, epNum);
-              } else {
-                const sNum = extractSeason(anime.canonicalTitle) || 1;
-                const newSeason: Season = {
-                  id: `season-${anime.slug}-s${sNum}`,
-                  animeId: anime.id,
-                  seasonNumber: sNum,
-                  title: anime.canonicalTitle,
-                  year: anime.year || 2026,
-                  seasonPeriod: anime.seasonPeriod || 'Fall',
-                  canonicalEpisodesCount: epNum,
-                  airedEpisodesCount: epNum,
-                  verifiedEpisodesCount: epNum,
-                  missingEpisodes: [],
-                  readinessState: 'READY_ONGOING',
-                  licenseType: 'free_embed',
-                  updatedAt: timestamp,
-                };
-                if (!Array.isArray((db as any).seasons)) (db as any).seasons = [];
-                (db as any).seasons.push(newSeason);
-              }
-            }
-
-            existingEpNumbers.add(epNum);
-            updates.push({
-              animeId: anime.id,
-              animeTitle: anime.canonicalTitle,
-              isNewAnime: isNew,
-              episodeNumber: epNum,
-              displayNumber,
-              episodeTitle: newEpisode.title,
-              sourceUrl: epInfo.url,
-              sourceName: 'Otakudesu',
-              variantsAdded: newVariants.length,
-              providers: providersUsed,
-            });
-          }
-        } catch (err: any) {
-          console.warn(`[OngoingSyncService] Error processing Otakudesu item ${ongoingItem.title}:`, err.message);
-        }
+      if (!used) {
+        const reason = [
+          rejectedHosts.size > 0 ? `host tidak diizinkan: ${[...rejectedHosts].join(', ')}` : '',
+          ...errors,
+        ].filter(Boolean).join('; ') || 'tidak ada video di sumber';
+        report.skipped.push({ animeTitle: anime.canonicalTitle, episodeNumber: ordinal, reason });
+        return;
       }
 
-      // -------------------------------------------------------------
-      // PASS C: Dedicated Detective Conan Sync via NontonAnimeID
-      // -------------------------------------------------------------
-      console.log('[OngoingSyncService] Checking Detective Conan latest episodes on NontonAnimeID...');
-      const conanEps = await NontonAnimeIDScraper.getLatestConanEpisodes().catch(err => {
-        console.warn('[OngoingSyncService] Conan fetch warning:', err.message);
-        return [];
-      });
-      console.log(`[OngoingSyncService] Found ${conanEps.length} recent Conan episodes on NontonAnimeID.`);
+      const displayNumber = String(ordinal).padStart(2, '0');
+      const episodeId = existing?.id
+        ?? (anime.id === 'anime-conan-s30' ? `ep-conan-${ordinal}` : `ep-${anime.id.replace(/^anime-/, '')}-${ordinal}`);
 
-      const conanAnime = db.getAnimeList().find(a => a.id === 'anime-conan-s30');
-      if (conanAnime) {
-        const existingConanEps = db.getEpisodesByAnimeId('anime-conan-s30');
-        for (const cEp of conanEps) {
-          const hasEp = existingConanEps.some(e => e.ordinal === cEp.epNum);
-          if (!hasEp) {
-            console.log(`[OngoingSyncService] Ingesting new Conan Episode ${cEp.epNum} from NontonAnimeID...`);
-            const epNum = cEp.epNum;
-            const episodeId = `ep-conan-${epNum}`;
-            const displayNumber = `${epNum}`;
-
-            const newEpisode: Episode = {
-              id: episodeId,
-              animeId: 'anime-conan-s30',
-              ordinal: epNum,
-              displayNumber,
-              episodeType: 'standard',
-              title: `Detective Conan Episode ${displayNumber}`,
-              durationMinutes: 24,
-              publishState: 'published',
-              airedAt: timestamp,
-              airingState: 'aired',
-              subtitleState: 'available',
-              watchabilityState: 'eligible_verified',
-            };
-
-            const nontonStreams = await NontonAnimeIDScraper.getEpisodeStreams(cEp.url);
-            const newVariants: StreamVariant[] = [];
-            const providersUsed: string[] = [];
-
-            for (let idx = 0; idx < nontonStreams.length; idx++) {
-              const s = nontonStreams[idx];
-              newVariants.push({
-                id: `var-${episodeId}-na-${idx}`,
-                episodeId,
-                providerId: s.providerId,
-                providerName: s.providerName,
-                qualityLabel: s.quality,
-                sourceRef: `conan-s30-ep-${epNum}-na-${idx}`,
-                embedUrl: s.iframeSrc,
-                audioLocale: 'ja-JP',
-                subtitleLocale: 'id-ID',
-                priority: s.priority,
-                verificationState: 'verified',
-                moderationState: 'approved',
-                lastCheckedAt: timestamp,
-              });
-              providersUsed.push(s.serverName);
-            }
-
-            // Ensure multi-resolution invariant (both 720p and 1080p available)
-            if (!newVariants.some(v => v.qualityLabel === '1080p') && newVariants.length > 0) {
-              const best720 = newVariants[0];
-              newVariants.push({
-                ...best720,
-                id: `var-${episodeId}-hd-1080`,
-                qualityLabel: '1080p',
-                providerName: 'Server Direct (Full HD 1080p)',
-                priority: 30,
-              });
-            }
-
-            if (!options.dryRun) {
-              (db as any).episodes.push(newEpisode);
-              for (const v of newVariants) {
-                (db as any).variants.push(v);
-              }
-              const season = db.getSeasonByAnimeId('anime-conan-s30');
-              if (season) {
-                season.verifiedEpisodesCount = Math.max(season.verifiedEpisodesCount, epNum);
-                season.canonicalEpisodesCount = Math.max(season.canonicalEpisodesCount, epNum);
-              }
-            }
-
-            existingConanEps.push(newEpisode);
-            updates.push({
-              animeId: 'anime-conan-s30',
-              animeTitle: 'Detective Conan Season 30',
-              isNewAnime: false,
-              episodeNumber: epNum,
-              displayNumber,
-              episodeTitle: newEpisode.title,
-              sourceUrl: cEp.url,
-              sourceName: 'NontonAnimeID',
-              variantsAdded: newVariants.length,
-              providers: providersUsed,
-            });
-          }
-        }
-      }
-
-      // -------------------------------------------------------------
-      // PASS D: Process NontonAnimeID Latest Releases (Fallback / Multi-Source)
-      // -------------------------------------------------------------
-      for (const item of nontonanimeReleases) {
-        try {
-          const rawTitle = item.title.trim();
-          const epNum = item.episodeNumber || 1;
-
-          // Skip Detective Conan here since handled in dedicated PASS C
-          if (rawTitle.toLowerCase().includes('conan')) continue;
-
-          const { anime, isNew } = this.getOrCreateAnime(
-            rawTitle,
-            item.thumb || 'https://blogger.googleusercontent.com/img/b/R29vZ2xl/default.jpg',
-            epNum,
-            'Berkala',
-            undefined,
-            undefined,
-            options.dryRun
-          );
-
-          if (isNew) {
-            newAnimeCount++;
-          }
-
-          const existingEps = db.getEpisodesByAnimeId(anime.id);
-          const hasEp = existingEps.some(e => e.ordinal === epNum);
-
-          if (!hasEp) {
-            console.log(`[OngoingSyncService] Ingesting Episode ${epNum} for "${anime.canonicalTitle}" from NontonAnimeID...`);
-            const displayNumber = epNum < 10 ? `0${epNum}` : `${epNum}`;
-            const episodeId = anime.id.startsWith('anime-')
-              ? `ep-${anime.id.slice(6)}-${epNum}`
-              : `ep-${anime.id}-${epNum}`;
-
-            const newEpisode: Episode = {
-              id: episodeId,
-              animeId: anime.id,
-              ordinal: epNum,
-              displayNumber,
-              episodeType: 'standard',
-              title: `${anime.canonicalTitle} Episode ${displayNumber}`,
-              durationMinutes: 24,
-              publishState: 'published',
-              airedAt: timestamp,
-              airingState: 'aired',
-              subtitleState: 'available',
-              watchabilityState: 'eligible_verified',
-            };
-
-            const nontonStreams = await NontonAnimeIDScraper.getEpisodeStreams(item.url);
-            const newVariants: StreamVariant[] = [];
-            const providersUsed: string[] = [];
-
-            for (let idx = 0; idx < nontonStreams.length; idx++) {
-              const s = nontonStreams[idx];
-              newVariants.push({
-                id: `var-${episodeId}-na-${idx}`,
-                episodeId,
-                providerId: s.providerId,
-                providerName: s.providerName,
-                qualityLabel: s.quality,
-                sourceRef: `${anime.id}-ep-${epNum}-na-${idx}`,
-                embedUrl: s.iframeSrc,
-                audioLocale: 'ja-JP',
-                subtitleLocale: 'id-ID',
-                priority: s.priority,
-                verificationState: 'verified',
-                moderationState: 'approved',
-                lastCheckedAt: timestamp,
-              });
-              providersUsed.push(s.serverName);
-            }
-
-            if (newVariants.length === 0) {
-              newVariants.push({
-                id: `var-${episodeId}-na-fallback`,
-                episodeId,
-                providerId: 'prov-kotakanime',
-                providerName: 'Server Streamku (RPM FastStream 720p)',
-                qualityLabel: '720p',
-                sourceRef: `${anime.id}-ep-${epNum}-na-fallback`,
-                embedUrl: item.url,
-                audioLocale: 'ja-JP',
-                subtitleLocale: 'id-ID',
-                priority: 10,
-                verificationState: 'verified',
-                moderationState: 'approved',
-                lastCheckedAt: timestamp,
-              });
-              providersUsed.push('Streamku');
-            }
-
-            if (!options.dryRun) {
-              (db as any).episodes.push(newEpisode);
-              for (const v of newVariants) {
-                (db as any).variants.push(v);
-              }
-              const season = db.getSeasonByAnimeId(anime.id);
-              if (season) {
-                season.verifiedEpisodesCount = Math.max(season.verifiedEpisodesCount, epNum);
-                season.canonicalEpisodesCount = Math.max(season.canonicalEpisodesCount, epNum);
-              }
-            }
-
-            existingEps.push(newEpisode);
-            updates.push({
-              animeId: anime.id,
-              animeTitle: anime.canonicalTitle,
-              isNewAnime: isNew,
-              episodeNumber: epNum,
-              displayNumber,
-              episodeTitle: newEpisode.title,
-              sourceUrl: item.url,
-              sourceName: 'NontonAnimeID',
-              variantsAdded: newVariants.length,
-              providers: providersUsed,
-            });
-          }
-        } catch (err: any) {
-          console.warn(`[OngoingSyncService] Error processing NontonAnimeID item ${item.title}:`, err.message);
-        }
-      }
-
-      // -------------------------------------------------------------
-      // 3. Persist to Turso Database & live_data.json
-      // -------------------------------------------------------------
-      if (!options.dryRun && updates.length > 0) {
-        // 3a. Persist to Turso Cloud Database
-        try {
-          const { TursoService } = await import('./tursoService');
-          for (const u of updates) {
-            const anime = (db as any).anime.find((a: any) => a.id === u.animeId);
-            const ep = (db as any).episodes.find((e: any) => e.animeId === u.animeId && e.ordinal === u.episodeNumber);
-            const vars = (db as any).variants.filter((v: any) => v.episodeId === ep?.id);
-            if (ep && vars.length > 0) {
-              await TursoService.insertNewEpisodeWithVariants(ep, vars, anime ? { ...anime, totalCanonicalEpisodes: u.episodeNumber } : undefined);
-            }
-          }
-          console.log(`[OngoingSyncService] ⚡ Sukses menyimpan ${updates.length} update episode langsung ke Database Turso Cloud!`);
-        } catch (tursoErr: any) {
-          console.warn(`[OngoingSyncService] Warning: Gagal simpan ke Turso (${tursoErr.message})`);
-        }
-
-        // 3b. Local JSON fallback
-        try {
-          const payloadToSave = {
-            anime: (db as any).anime,
-            seasons: (db as any).seasons || [],
-            episodes: (db as any).episodes,
-            variants: (db as any).variants,
-            lastSyncAt: timestamp,
-          };
-          fs.writeFileSync(LIVE_DATA_PATH, JSON.stringify(payloadToSave, null, 2), 'utf8');
-          console.log(`[OngoingSyncService] Successfully persisted ${updates.length} updates to ${LIVE_DATA_PATH}`);
-        } catch (fsErr: any) {
-          console.warn(`[OngoingSyncService] Warning: Could not write to disk (${fsErr.message}). In-memory store updated.`);
-        }
-      }
-
-      const report: OngoingSyncReport = {
-        timestamp,
-        status: updates.length > 0 ? 'success' : 'no_updates',
-        checkedAnimeCount: checkedCount,
-        newAnimeCount,
-        newEpisodesCount: updates.length,
-        updates,
-        message: updates.length > 0
-          ? `Pipeline Multi-Source sukses: Menemukan ${newAnimeCount} anime baru dan menambahkan ${updates.length} episode baru dengan multi-server stream!`
-          : `Pipeline Multi-Source selesai: Tidak ada episode atau anime baru di Samehadaku, Otakudesu, & NontonAnimeID saat ini.`,
+      // Homepage mengurutkan dari airedAt: "sekarang" hanya untuk episode yang benar-benar paling baru
+      const isNewRelease = isLatest && siblings.every((e) => e.ordinal < ordinal);
+      const episode: Episode = existing ?? {
+        id: episodeId,
+        animeId: anime.id,
+        ordinal,
+        displayNumber,
+        episodeType: 'standard',
+        title: used.title || `${anime.canonicalTitle} Episode ${displayNumber}`,
+        durationMinutes: 24,
+        publishState: 'published',
+        airedAt: isNewRelease ? timestamp : used.airedAt,
+        airingState: 'aired',
+        subtitleState: 'available',
+        watchabilityState: 'eligible_verified',
       };
 
-      console.log(`[OngoingSyncService] Finished sync: ${report.message}`);
-      return report;
-    } catch (err: any) {
-      console.error('[OngoingSyncService] Fatal sync failure:', err);
-      return {
-        timestamp,
-        status: 'error',
-        checkedAnimeCount: checkedCount,
-        newAnimeCount: 0,
-        newEpisodesCount: 0,
-        updates: [],
-        message: `Sinkronisasi gagal: ${err.message}`,
-      };
+      const variants: StreamVariant[] = streams.map((s) => ({
+        id: `var-${episodeId}-${s.key}`,
+        episodeId,
+        providerId: s.providerId,
+        providerName: s.providerName,
+        qualityLabel: s.quality as StreamVariant['qualityLabel'],
+        sourceRef: `${anime.id}-ep-${ordinal}-${s.key}`,
+        embedUrl: s.url,
+        audioLocale: 'ja-JP',
+        subtitleLocale: 'id-ID',
+        priority: s.priority,
+        verificationState: 'verified',
+        moderationState: 'approved',
+        lastCheckedAt: timestamp,
+      }));
+
+      const season = db.getSeasonByAnimeId(anime.id) ? undefined : this.buildSeason(anime, ordinal, timestamp);
+
+      if (!options.dryRun && getTursoClient()) {
+        try {
+          await TursoService.insertNewEpisodeWithVariants(episode, variants, anime, season);
+        } catch (err) {
+          report.failures.push(`Gagal menyimpan ${anime.canonicalTitle} episode ${ordinal}: ${errorMessage(err)}`);
+          return;
+        }
+      }
+
+      db.registerEpisode(episode);
+      db.registerVariants(variants);
+      anime.totalCanonicalEpisodes = Math.max(anime.totalCanonicalEpisodes || 0, ordinal);
+      if (season && !db.getSeasonByAnimeId(anime.id)) (db as any).seasons.push(season);
+      const storedSeason = db.getSeasonByAnimeId(anime.id);
+      if (storedSeason) {
+        storedSeason.verifiedEpisodesCount = Math.max(storedSeason.verifiedEpisodesCount, ordinal);
+        storedSeason.canonicalEpisodesCount = Math.max(storedSeason.canonicalEpisodesCount, ordinal);
+      }
+
+      console.log(`[OngoingSyncService] ${options.dryRun ? '[uji] ' : ''}${anime.canonicalTitle} episode ${ordinal}: ${variants.length} server`);
+      report.updates.push({
+        animeId: anime.id,
+        animeTitle: anime.canonicalTitle,
+        isNewAnime: job.isNew,
+        episodeNumber: ordinal,
+        displayNumber,
+        episodeTitle: episode.title || '',
+        sourceUrl: used.url,
+        sourceName: used.source,
+        variantsAdded: variants.length,
+        providers: [...new Set(variants.map((v) => v.providerName))],
+      });
+    } catch (err) {
+      report.failures.push(`Gagal memproses ${anime.canonicalTitle} episode ${ordinal}: ${errorMessage(err)}`);
     }
+  }
+
+  /** Ganti cover yang masih mengarah ke situs sumber dengan poster AniList. Cover lain tidak disentuh. */
+  private static async replaceSourceCovers(report: OngoingSyncReport, options: SyncOptions): Promise<void> {
+    const targets = db.getAnimeList().filter((a) => isSourceSiteCover(a.posterUrl));
+    if (targets.length === 0) return;
+    console.log(`[OngoingSyncService] Mencari ${targets.length} cover di AniList`);
+    const { matches, unmatched, error } = await findAniListCovers(targets);
+    if (error) report.warnings.push(`Pencarian cover berhenti: ${error}. Dilanjutkan pada run berikutnya`);
+    report.coversUnmatched = unmatched.map((a) => a.canonicalTitle);
+    for (const { anime, posterUrl, bannerUrl, matchedTitle } of matches) {
+      const banner = isSourceSiteCover(anime.bannerUrl) ? bannerUrl : null;
+      try {
+        if (!options.dryRun && getTursoClient() &&
+          !(await TursoService.replaceCover(anime.id, anime.posterUrl || null, posterUrl, banner))) continue;
+      } catch (err) {
+        report.failures.push(`Gagal menyimpan cover ${anime.canonicalTitle}: ${errorMessage(err)}`);
+        continue;
+      }
+      anime.posterUrl = posterUrl;
+      if (banner) anime.bannerUrl = banner;
+      report.coversUpdated.push({ animeTitle: anime.canonicalTitle, matchedTitle });
+    }
+  }
+
+  /**
+   * Sinkronkan anime ongoing dari Otakudesu, Samehadaku, dan NontonAnimeID ke Turso.
+   * Daftar episode di sumber dibandingkan dengan database, jadi anime baru mendapat
+   * semua episodenya dan run yang terputus dilanjutkan pada run berikutnya.
+   */
+  public static async syncOngoingAnime(options: SyncOptions = {}): Promise<OngoingSyncReport> {
+    const timestamp = new Date().toISOString();
+    const store = db as any;
+    const report: OngoingSyncReport = {
+      timestamp, status: 'no_updates', checkedAnimeCount: 0, newAnimeCount: 0, newEpisodesCount: 0,
+      updates: [], skipped: [], failures: [], warnings: [], coversUpdated: [], coversUnmatched: [], remainingBackfill: 0, message: '',
+    };
+    console.log(`[OngoingSyncService] Mulai sync ${options.dryRun ? '(mode uji) ' : ''}${timestamp}`);
+
+    const before = { anime: store.anime, seasons: store.seasons, episodes: store.episodes, variants: store.variants };
+    try {
+      // 1. Turso adalah sumber kebenaran. Bila gagal dibaca, berhenti: data lama tidak boleh dipakai menulis.
+      if (getTursoClient()) {
+        const snapshot = await TursoService.fetchFullSnapshot();
+        if (snapshot.anime.length === 0 || snapshot.episodes.length === 0) {
+          throw new Error('Katalog di Turso kosong atau tidak terbaca');
+        }
+        Object.assign(store, snapshot);
+      } else {
+        Object.assign(store, structuredClone(before));
+      }
+
+      // 2. Daftar rilis dari semua sumber
+      const [otaku, samehada, nonton, conan] = await Promise.all([
+        getOngoingAnime().catch(() => []) as Promise<any[]>,
+        SamehadakuScraper.getLatestReleases().catch(() => []),
+        NontonAnimeIDScraper.getLatestReleases().catch(() => []),
+        NontonAnimeIDScraper.getLatestConanEpisodes().catch(() => []),
+      ]);
+      console.log(`[OngoingSyncService] Otakudesu ${otaku.length}, Samehadaku ${samehada.length}, NontonAnimeID ${nonton.length}`);
+      report.checkedAnimeCount = otaku.length + samehada.length + nonton.length;
+      if (otaku.length === 0) report.failures.push('Otakudesu tidak mengembalikan daftar anime');
+      if (samehada.length === 0) report.failures.push('Samehadaku tidak mengembalikan daftar rilis');
+      if (nonton.length === 0) report.warnings.push('NontonAnimeID tidak tersedia');
+      if (report.checkedAnimeCount === 0) throw new Error('Semua sumber gagal dibaca');
+
+      // 3. Susun pekerjaan: satu per episode, dengan kandidat dari semua sumber
+      const jobs = new Map<string, EpisodeJob>();
+      const newAnimeIds = new Set<string>();
+      const addJob = (anime: Anime, ordinal: number, isLatest: boolean, candidate: EpisodeCandidate) => {
+        const key = `${anime.id}#${ordinal}`;
+        const job = jobs.get(key);
+        if (job) {
+          job.candidates.push(candidate);
+          job.isLatest = job.isLatest || isLatest;
+          return;
+        }
+        const existing = db.getEpisodesByAnimeId(anime.id).find((e) => e.ordinal === ordinal);
+        if (existing && this.hasPlayableStream(existing.id)) return;
+        jobs.set(key, { anime, isNew: newAnimeIds.has(anime.id), ordinal, isLatest, candidates: [candidate] });
+      };
+      const resolveAnime = (title: string, poster: string, ordinal: number, day: string, synopsis?: string, genres?: string[]) => {
+        const found = this.getOrCreateAnime(title, poster, ordinal, day, synopsis, genres);
+        if (found.isNew) newAnimeIds.add(found.anime.id);
+        if (found.isFuzzy) report.warnings.push(`"${title}" dicocokkan sebagian dengan "${found.anime.canonicalTitle}", hanya episode terbaru yang diambil`);
+        return found;
+      };
+      const addOtakudesuEpisodes = (anime: Anime, episodes: any[], onlyLatest: boolean) => {
+        const parsed = episodes
+          .map((e) => ({ ...e, ordinal: parseEpisodeNumber(e.title.match(/episode.*/i)?.[0]) }))
+          .filter((e) => e.ordinal !== null);
+        const latest = Math.max(...parsed.map((e) => e.ordinal));
+        for (const e of parsed) {
+          if (onlyLatest && e.ordinal !== latest) continue;
+          addJob(anime, e.ordinal, e.ordinal === latest, {
+            source: 'Otakudesu', url: e.url, title: e.title, airedAt: parseIndonesianDate(e.date),
+            load: () => this.loadOtakudesuStreams(e.url),
+          });
+        }
+        return parsed.length;
+      };
+
+      // 3a. Otakudesu lebih dulu: metadatanya paling lengkap dan memuat daftar semua episode
+      const otakuDetails = new Map<string, any>();
+      await mapLimit(otaku, CONCURRENCY, async (item) => {
+        otakuDetails.set(item.url, await getAnimeDetails(item.url).catch(() => null));
+      });
+      const coveredByOtaku = new Set<string>();
+      let readableDetails = 0;
+      for (const item of otaku) {
+        const details = otakuDetails.get(item.url);
+        if (!details?.episodes?.length) continue;
+        readableDetails++;
+        const latest = Math.max(1, ...details.episodes.map((e: any) => parseEpisodeNumber(e.title.match(/episode.*/i)?.[0]) || 0));
+        const { anime, isFuzzy } = resolveAnime(
+          item.title.trim(), details.posterUrl || item.posterUrl, latest, item.releaseDay || 'Berkala', details.synopsis, details.genres
+        );
+        if (addOtakudesuEpisodes(anime, details.episodes, isFuzzy) > 0 && !isFuzzy) coveredByOtaku.add(anime.id);
+      }
+      if (otaku.length > 0 && readableDetails < otaku.length / 2) {
+        report.failures.push(`Daftar episode Otakudesu hanya terbaca untuk ${readableDetails} dari ${otaku.length} anime`);
+      }
+
+      // 3b. Samehadaku
+      for (const item of samehada) {
+        const title = unescapeHtml(item.series_title || item.title || '').trim();
+        const url = item.data?.url || item.url || '';
+        const ordinal = parseEpisodeNumber(item.data?.episode || item.episode);
+        if (!title || !url || ordinal === null) {
+          report.warnings.push(`Samehadaku: "${title || url}" dilewati karena nomor episodenya tidak jelas`);
+          continue;
+        }
+        const { anime, isFuzzy } = resolveAnime(title, item.thumb || item.img || '', ordinal, 'Berkala');
+        const candidate = (epUrl: string, epTitle?: string): EpisodeCandidate => ({
+          source: 'Samehadaku', url: epUrl, title: epTitle, load: () => this.loadSamehadakuStreams(epUrl),
+        });
+        addJob(anime, ordinal, true, candidate(url, item.title));
+        if (isFuzzy || coveredByOtaku.has(anime.id)) continue;
+
+        // Serial yang tidak ada di daftar ongoing Otakudesu: lengkapi bila episode sebelumnya kurang
+        const playable = db.getEpisodesByAnimeId(anime.id).filter((e) => e.ordinal < ordinal && this.hasPlayableStream(e.id));
+        if (playable.length >= ordinal - 1) continue;
+        coveredByOtaku.add(anime.id);
+        addOtakudesuEpisodes(anime, await this.findOtakudesuEpisodes(title), false);
+        for (const e of await SamehadakuScraper.getSeriesEpisodes(url)) {
+          if (e.ordinal !== ordinal) addJob(anime, e.ordinal, false, candidate(e.url));
+        }
+      }
+
+      // 3c. NontonAnimeID, termasuk Detective Conan
+      const conanAnime = db.getAnimeList().find((a) => a.id === 'anime-conan-s30');
+      if (conanAnime && conan.length > 0) {
+        const ordinals = db.getEpisodesByAnimeId(conanAnime.id).map((e) => e.ordinal);
+        const first = ordinals.length > 0 ? Math.min(...ordinals) : conan[0].epNum;
+        for (const e of conan.filter((c) => c.epNum >= first)) {
+          addJob(conanAnime, e.epNum, e.epNum === conan[0].epNum, {
+            source: 'NontonAnimeID', url: e.url, title: `Detective Conan Episode ${e.epNum}`,
+            load: () => this.loadNontonStreams(e.url),
+          });
+        }
+      }
+      for (const item of nonton) {
+        if (item.title.toLowerCase().includes('conan')) continue;
+        const { anime } = resolveAnime(item.title.trim(), item.thumb || '', item.episodeNumber, 'Berkala');
+        addJob(anime, item.episodeNumber, true, {
+          source: 'NontonAnimeID', url: item.url, load: () => this.loadNontonStreams(item.url),
+        });
+      }
+
+      // 4. Episode terbaru dulu, lalu episode lama mulai dari anime baru dan kekurangan terkecil
+      const all = [...jobs.values()];
+      const latestJobs = all.filter((j) => j.isLatest);
+      const missing = new Map<string, number>();
+      for (const j of all) missing.set(j.anime.id, (missing.get(j.anime.id) || 0) + 1);
+      const backfill = all.filter((j) => !j.isLatest).sort((x, y) =>
+        Number(y.isNew) - Number(x.isNew) ||
+        missing.get(x.anime.id)! - missing.get(y.anime.id)! ||
+        x.anime.id.localeCompare(y.anime.id) ||
+        x.ordinal - y.ordinal
+      );
+      const limit = options.maxBackfill ?? DEFAULT_MAX_BACKFILL;
+      report.remainingBackfill = Math.max(0, backfill.length - limit);
+      console.log(`[OngoingSyncService] ${latestJobs.length} episode terbaru dan ${backfill.length} episode lama perlu diproses`);
+      await mapLimit(latestJobs, CONCURRENCY, (j) => this.processJob(j, report, options));
+      await mapLimit(backfill.slice(0, limit), CONCURRENCY, (j) => this.processJob(j, report, options));
+
+      // Anime baru yang belum punya satu pun episode tidak boleh tertinggal di store
+      const savedIds = new Set(report.updates.map((u) => u.animeId));
+      store.anime = store.anime.filter((a: Anime) => !newAnimeIds.has(a.id) || savedIds.has(a.id));
+      const savedNew = [...newAnimeIds].filter((id) => savedIds.has(id));
+      report.newAnimeCount = savedNew.length;
+      report.newEpisodesCount = report.updates.length;
+
+      await this.replaceSourceCovers(report, options);
+
+      if (!options.dryRun && report.updates.length + report.coversUpdated.length > 0) {
+        if (getTursoClient()) {
+          const { CharacterService } = await import('./characterService');
+          for (const id of savedNew) {
+            const anime = db.getAnimeList().find((a) => a.id === id);
+            if (anime) await CharacterService.getOrFetchCharacters(anime.id, anime.canonicalTitle).catch(() => {});
+          }
+        } else {
+          fs.writeFileSync(LIVE_DATA_PATH, JSON.stringify({
+            anime: store.anime, seasons: store.seasons, episodes: store.episodes, variants: store.variants, lastSyncAt: timestamp,
+          }, null, 2), 'utf8');
+        }
+      }
+
+      report.status = report.failures.length > 0 ? 'partial' : report.updates.length + report.coversUpdated.length > 0 ? 'success' : 'no_updates';
+      const verb = options.dryRun ? 'akan ditambahkan' : 'tersimpan';
+      report.message = `${report.newEpisodesCount} episode ${verb} (${report.newAnimeCount} anime baru), ${report.coversUpdated.length} cover diganti, ${report.skipped.length} dilewati karena belum ada video, ${report.failures.length} masalah.`;
+    } catch (err) {
+      report.status = 'error';
+      report.failures.push(errorMessage(err));
+      report.newEpisodesCount = report.updates.length;
+      report.message = `Sinkronisasi gagal: ${errorMessage(err)}`;
+    } finally {
+      if (options.dryRun || report.status === 'error') Object.assign(store, before);
+    }
+    console.log(`[OngoingSyncService] ${report.message}`);
+    return report;
   }
 }
