@@ -1,18 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/services/store';
+import { denyUnlessRole, ORDER_STAFF_ROLES } from '@/lib/server/apiAuth';
 
 export async function POST(req: NextRequest) {
   try {
-    // Verifikasi keamanan asal request (hanya internal Anime Home atau token admin)
-    const referer = req.headers.get('referer') || '';
-    const host = req.headers.get('host') || '';
-    const authHeader = req.headers.get('authorization') || '';
-    const isInternal = !referer || referer.includes(host) || referer.includes('anime-home-psi.vercel.app') || referer.includes('localhost');
-    const isAdminAuth = authHeader.includes('Bearer ') || req.cookies.get('ah_session')?.value;
-
-    if (!isInternal && !isAdminAuth) {
-      return NextResponse.json({ error: 'Akses ditolak: Hanya administrator yang berhak meneruskan pesanan.' }, { status: 403 });
-    }
+    const denied = await denyUnlessRole(ORDER_STAFF_ROLES);
+    if (denied) return denied;
 
     const body = await req.json();
     const { orderId } = body;

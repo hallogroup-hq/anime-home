@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { ChatMessage, MerchItem } from '@/types';
+import { createVisitorSessionId, isVisitorSessionId } from '@/lib/chatSession';
 import { MessageSquare, X, Send, Bot, ShieldCheck, Loader2 } from 'lucide-react';
 
 export function LiveSupportWidget() {
@@ -19,8 +20,8 @@ export function LiveSupportWidget() {
     let sid = '';
     if (typeof window !== 'undefined') {
       sid = localStorage.getItem('anime_home_chat_session') || '';
-      if (!sid) {
-        sid = `session-usr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      if (!isVisitorSessionId(sid)) {
+        sid = createVisitorSessionId();
         localStorage.setItem('anime_home_chat_session', sid);
       }
       setSessionId(sid);

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requestDynamicQRIS, GOPAY_MERCHANT_INFO } from '@/lib/services/paymentGateway';
+import { db } from '@/lib/services/store';
 import { checkRateLimit, getClientIp, isAllowedOrigin } from '@/lib/server/rateLimit';
 
 export async function POST(req: NextRequest) {
@@ -33,20 +34,24 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json().catch(() => ({}));
-    const { amount, orderId, customerName } = body;
-
-    const parsedAmount = Math.round(Number(amount));
-    if (isNaN(parsedAmount) || parsedAmount < 1000 || parsedAmount > 50000000) {
+    const order = typeof body.orderId === 'string' ? db.getOrderById(body.orderId) : undefined;
+    if (!order) {
       return NextResponse.json(
-        { success: false, error: 'Nominal pembayaran tidak valid (Minimal Rp 1.000)' },
-        { status: 400 }
+        { success: false, error: 'Pesanan tidak ditemukan. Silakan ulangi pemesanan.' },
+        { status: 404 }
+      );
+    }
+    if (order.paymentStatus === 'paid') {
+      return NextResponse.json(
+        { success: false, error: 'Pesanan ini sudah lunas.' },
+        { status: 409 }
       );
     }
 
-    // 3. Request dynamic QRIS from GoPay Merchant Gateway
-    const qrisResult = await requestDynamicQRIS(parsedAmount, {
-      orderId: typeof orderId === 'string' ? orderId.slice(0, 80) : undefined,
-      customerName: typeof customerName === 'string' ? customerName.slice(0, 100) : undefined,
+    // 3. Nominal selalu diambil dari pesanan, bukan dari klien
+    const qrisResult = await requestDynamicQRIS(order.totalAmount, {
+      orderId: order.id,
+      customerName: order.customerName,
     });
 
     if (!qrisResult.success) {
@@ -55,6 +60,12 @@ export async function POST(req: NextRequest) {
         { status: 500 }
       );
     }
+
+    db.attachQrisToOrder(order.id, {
+      qrisId: qrisResult.qris_id,
+      trxId: qrisResult.trx_id,
+      amount: qrisResult.amount,
+    });
 
     return NextResponse.json({
       success: true,

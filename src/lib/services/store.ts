@@ -962,11 +962,20 @@ class AnimeHomeDataStore {
     const newOrder: MerchOrder = {
       ...data,
       supplierUrl: data.supplierUrl || merch?.supplierUrl || '',
-      id: `order-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `order-${crypto.randomUUID()}`,
       createdAt: new Date().toISOString(),
     };
     this.orders.unshift(newOrder);
     return newOrder;
+  }
+
+  /** Mengikat QRIS ke pesanan agar pembayaran lain tidak bisa dipakai untuk melunasinya. */
+  public attachQrisToOrder(orderId: string, qris: { qrisId: string; trxId: string; amount: number }): void {
+    const order = this.orders.find(o => o.id === orderId);
+    if (!order) return;
+    order.qrisId = qris.qrisId;
+    order.qrisTrxId = qris.trxId;
+    order.qrisAmount = qris.amount;
   }
 
   public updateOrderStatus(orderId: string, updates: { 

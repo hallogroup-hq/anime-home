@@ -12,6 +12,20 @@ function hashPassword(password: string): string {
   return crypto.createHash('sha256').update(password + 'anime_home_salt_v1').digest('hex');
 }
 
+// Hash password bawaan yang pernah bocor di repo publik. Tidak boleh dipakai login lagi.
+const LEAKED_PASSWORD_HASHES = new Set([
+  'b6f28027ac01ced9bd986cdde6bd77ffe4bfe1f89620ed3434af87f914bab2a3',
+  'f144f145d1865bd14e649e5984126e7e29db98eafbab0afa783e2cbc3668b0e3',
+]);
+
+/** Kredensial pemilik dari ADMIN_EMAIL dan ADMIN_PASSWORD (min. 12 karakter), atau null. */
+function getOwnerCredentials(): { email: string; passwordHash: string } | null {
+  const email = process.env.ADMIN_EMAIL?.toLowerCase().trim();
+  const password = process.env.ADMIN_PASSWORD;
+  if (!email || !password || password.length < 12) return null;
+  return { email, passwordHash: hashPassword(password) };
+}
+
 export async function getCurrentUser() {
   try {
     const cookieStore = await cookies();
@@ -67,6 +81,12 @@ export async function loginAction(params: { email: string; password?: string }) 
     };
   }
 
+  // Akun pemilik disiapkan dari env hanya setelah password-nya terbukti benar
+  const owner = getOwnerCredentials();
+  if (owner && owner.email === email && hashPassword(password) === owner.passwordHash) {
+    await UserRepository.upsertOwner(owner.email, owner.passwordHash);
+  }
+
   const user = await UserRepository.getUserByEmail(email);
 
   if (!user) {
@@ -85,7 +105,7 @@ export async function loginAction(params: { email: string; password?: string }) 
   }
 
   const inputHash = hashPassword(password);
-  if (inputHash !== user.passwordHash) {
+  if (inputHash !== user.passwordHash || LEAKED_PASSWORD_HASHES.has(inputHash)) {
     const currentAttempts = (lockInfo?.count || 0) + 1;
     if (currentAttempts >= 5) {
       failedLoginAttempts.set(email, { count: currentAttempts, lockedUntil: now + 5 * 60 * 1000 });
@@ -151,13 +171,12 @@ export async function registerAction(params: { email: string; username: string; 
   }
 
   const existing = await UserRepository.getUserByEmail(email);
-  if (existing) {
+  if (existing || email === process.env.ADMIN_EMAIL?.toLowerCase().trim()) {
     return { success: false, error: 'Alamat email ini sudah terdaftar. Silakan pilih tab "Masuk".' };
   }
 
-  // Role: otomatis owner jika email admin/owner resmi
-  const isSpecialAdmin = email === 'admin@animehome.id' || email === 'owner@animehome.id' || email.includes('admin@');
-  const role: UserRole = isSpecialAdmin ? 'owner' : 'user';
+  // Pendaftaran publik selalu menjadi pengguna biasa. Peran staf tidak pernah ditentukan dari email.
+  const role: UserRole = 'user';
 
   const user = await UserRepository.createUser({
     email,
