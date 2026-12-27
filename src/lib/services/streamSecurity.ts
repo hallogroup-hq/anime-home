@@ -1,6 +1,27 @@
 import crypto from 'crypto';
 
-const STREAM_SECRET = process.env.STREAM_SECURITY_SECRET || 'anime-home-secure-stream-key-2026-xyz789';
+const globalForStream = globalThis as typeof globalThis & { __streamTicketSecret?: string };
+
+/**
+ * Rahasia penandatangan tiket, hanya tersedia di server. Tanpa STREAM_SECURITY_SECRET, rahasia
+ * diturunkan dari kredensial database agar tiket tetap valid di semua instance serverless.
+ * Disimpan di globalThis karena halaman dan route handler memuat salinan modul yang berbeda.
+ */
+function getStreamSecret(): string {
+  if (typeof window !== 'undefined') {
+    throw new Error('Tiket streaming hanya boleh dibuat di server.');
+  }
+  if (!globalForStream.__streamTicketSecret) {
+    const dbCredential = process.env.TURSO_AUTH_TOKEN || process.env.DATABASE_URL;
+    globalForStream.__streamTicketSecret =
+      process.env.STREAM_SECURITY_SECRET ||
+      (dbCredential
+        ? crypto.createHash('sha256').update(`stream-ticket:${dbCredential}`).digest('hex')
+        : crypto.randomBytes(32).toString('hex'));
+  }
+  return globalForStream.__streamTicketSecret;
+}
+
 const TICKET_EXPIRATION_MS = 4 * 60 * 60 * 1000; // 4 jam
 
 export interface StreamTicketData {
@@ -51,31 +72,8 @@ function fromBase64Url(base64url: string): string {
   return '';
 }
 
-/**
- * Safe HMAC-SHA256 calculation that runs seamlessly in Node.js server and falls back safely in browser.
- */
 function computeSignature(payload: string, secret: string): string {
-  try {
-    if (crypto && typeof crypto.createHmac === 'function') {
-      const hmac = crypto.createHmac('sha256', secret);
-      hmac.update(payload);
-      return hmac.digest('hex').slice(0, 32);
-    }
-  } catch {}
-
-  // Deterministic fallback for browser hydration contexts
-  let h1 = 0xdeadbeef ^ secret.length;
-  let h2 = 0x41c6ce57 ^ payload.length;
-  const full = secret + ':' + payload;
-  for (let i = 0; i < full.length; i++) {
-    const ch = full.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(16, '0') +
-         (4294967296 * (2097151 & h1) + (h2 >>> 0)).toString(16).padStart(16, '0');
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex').slice(0, 32);
 }
 
 /**
@@ -88,7 +86,7 @@ export function generateStreamTicket(params: {
 }): string {
   const expiresAt = Date.now() + TICKET_EXPIRATION_MS;
   const rawPayload = `${params.variantId}|${params.episodeId}|${params.quality || 'Auto'}|${expiresAt}`;
-  const signature = computeSignature(rawPayload, STREAM_SECRET);
+  const signature = computeSignature(rawPayload, getStreamSecret());
   const encodedPayload = toBase64Url(rawPayload);
   return `st_${encodedPayload}_${signature}`;
 }
@@ -121,7 +119,7 @@ export function verifyStreamTicket(ticket: string): {
       return { valid: false, reason: 'Tiket streaming telah kedaluwarsa' };
     }
 
-    const expectedSig = computeSignature(rawPayload, STREAM_SECRET);
+    const expectedSig = computeSignature(rawPayload, getStreamSecret());
     if (providedSig !== expectedSig) {
       return { valid: false, reason: 'Tanda tangan kriptografis tidak cocok' };
     }

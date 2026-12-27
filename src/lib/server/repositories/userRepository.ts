@@ -27,49 +27,27 @@ interface FallbackUserRecord {
   updatedAt: Date;
 }
 
-// In-memory fallback stores (used when dbOrm is offline / serverless without external DB)
-// Default credentials: AdminHome@2026#Secure!
-const ADMIN_PASSWORD_HASH = 'b6f28027ac01ced9bd986cdde6bd77ffe4bfe1f89620ed3434af87f914bab2a3';
+// In-memory fallback stores (used when dbOrm is offline / serverless without external DB).
+// Disimpan di globalThis karena halaman dan route handler memuat salinan modul yang berbeda;
+// tanpa ini sesi yang dibuat saat login tidak dikenali oleh API.
+interface FallbackStores {
+  users: Map<string, FallbackUserRecord>;
+  sessions: Map<string, AuthSession>;
+  watchlists: Map<string, WatchlistEntry[]>;
+  progress: Map<string, EpisodeProgress[]>;
+}
 
-const fallbackUsers = new Map<string, FallbackUserRecord>([
-  ['admin-root-01', {
-    id: 'admin-root-01',
-    email: 'admin@animehome.id',
-    username: 'Super Administrator',
-    passwordHash: ADMIN_PASSWORD_HASH,
-    role: 'owner',
-    avatarUrl: 'https://api.dicebear.com/7.x/identicon/svg?seed=admin',
-    isLoggedIn: true,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  }],
-  ['admin-owner-01', {
-    id: 'admin-owner-01',
-    email: 'owner@animehome.id',
-    username: 'AnimeHome Owner',
-    passwordHash: ADMIN_PASSWORD_HASH,
-    role: 'owner',
-    avatarUrl: 'https://api.dicebear.com/7.x/identicon/svg?seed=owner',
-    isLoggedIn: true,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  }],
-  ['user-member-01', {
-    id: 'user-member-01',
-    email: 'member@animehome.id',
-    username: 'Akmal Otaku',
-    passwordHash: 'f144f145d1865bd14e649e5984126e7e29db98eafbab0afa783e2cbc3668b0e3', // Akmal@2026Member!
-    role: 'user',
-    avatarUrl: 'https://api.dicebear.com/7.x/identicon/svg?seed=akmal',
-    isLoggedIn: true,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  }]
-]);
-
-const fallbackSessions = new Map<string, AuthSession>();
-const fallbackWatchlists = new Map<string, WatchlistEntry[]>();
-const fallbackProgress = new Map<string, EpisodeProgress[]>();
+const globalForUsers = globalThis as typeof globalThis & { __userFallbackStores?: FallbackStores };
+const stores: FallbackStores = (globalForUsers.__userFallbackStores ??= {
+  users: new Map<string, FallbackUserRecord>(),
+  sessions: new Map<string, AuthSession>(),
+  watchlists: new Map<string, WatchlistEntry[]>(),
+  progress: new Map<string, EpisodeProgress[]>(),
+});
+const fallbackUsers = stores.users;
+const fallbackSessions = stores.sessions;
+const fallbackWatchlists = stores.watchlists;
+const fallbackProgress = stores.progress;
 
 export class UserRepository {
   public static async getUserById(id: string) {
@@ -141,6 +119,29 @@ export class UserRepository {
     }
 
     return insertValues;
+  }
+
+  /** Menetapkan pemilik situs dari kredensial env. Baris yang sudah ada ditimpa. */
+  public static async upsertOwner(email: string, passwordHash: string): Promise<void> {
+    const cleanEmail = email.toLowerCase().trim();
+    const existing = await this.getUserByEmail(cleanEmail);
+    if (!existing) {
+      await this.createUser({ email: cleanEmail, username: 'Owner', passwordHash, role: 'owner' });
+      return;
+    }
+    if (existing.role === 'owner' && existing.passwordHash === passwordHash) return;
+
+    const changes = { passwordHash, role: 'owner' as const, updatedAt: new Date() };
+    const cached = fallbackUsers.get(existing.id);
+    if (cached) fallbackUsers.set(existing.id, { ...cached, ...changes });
+    if (dbOrm) {
+      // Sesi lama dicabut karena bisa jadi milik orang yang lebih dulu mendaftarkan email ini.
+      await dbOrm.delete(schema.sessions).where(eq(schema.sessions.userId, existing.id));
+      await dbOrm.update(schema.userProfiles).set(changes).where(eq(schema.userProfiles.id, existing.id));
+    }
+    for (const [token, session] of fallbackSessions) {
+      if (session.user.id === existing.id) fallbackSessions.delete(token);
+    }
   }
 
   public static async createSession(userId: string, durationDays = 30): Promise<AuthSession> {

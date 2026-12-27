@@ -138,6 +138,20 @@ No. Pengirim: 0812-9988-7766`;
     }
   };
 
+  const handleMarkPaid = async (order: MerchOrder) => {
+    if (!window.confirm(`Tandai pesanan #${order.id.slice(-6)} lunas? Pastikan dana sudah masuk di mutasi GoPay.`)) return;
+    const res = await fetch('/api/merch/orders', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId: order.id, paymentStatus: 'paid' }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      alert(data.error || 'Gagal menandai pesanan lunas');
+    }
+    reloadData();
+  };
+
   const handleUpdateShipping = async (orderId: string, status: 'processing' | 'shipped', tracking?: string) => {
     await fetch('/api/merch/orders', {
       method: 'PATCH',
@@ -407,12 +421,20 @@ Mohon diproses dan kirimkan nomor resinya. Terima kasih!`;
                             {order.paymentProofUrl && (
                               <a
                                 href={order.paymentProofUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
+                                download={`bukti-${order.id.slice(-6)}`}
                                 className="block text-[10px] text-zinc-400 hover:text-white underline mt-1"
                               >
                                 Bukti Transfer
                               </a>
+                            )}
+                            {order.paymentStatus === 'unpaid' && (
+                              <button
+                                type="button"
+                                onClick={() => handleMarkPaid(order)}
+                                className="block text-[10px] text-zinc-400 hover:text-white underline mt-1"
+                              >
+                                Tandai Lunas
+                              </button>
                             )}
                           </td>
                           <td className="py-3 px-4">

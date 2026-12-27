@@ -79,9 +79,7 @@ export function QuickCheckoutModal({
     const checkPaymentSilent = async () => {
       try {
         const query = new URLSearchParams({
-          trx_id: qrisData.trx_id,
           order_id: orderResult.id,
-          amount: String(qrisData.amount),
         });
 
         const res = await fetch(`/api/payment/status/${encodeURIComponent(qrisData.qris_id)}?${query.toString()}`);
@@ -122,19 +120,12 @@ export function QuickCheckoutModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           merchId: item.id,
-          merchName: item.name,
-          merchImage: item.imageUrl,
-          animeTitle: item.animeTitle,
           customerName,
           customerContact,
           shippingAddress,
           city,
           selectedVariant,
           quantity: 1,
-          totalAmount: item.price,
-          costAmount: item.costPrice || Math.round(item.price * 0.5),
-          profitAmount: item.price - (item.costPrice || Math.round(item.price * 0.5)),
-          paymentStatus: 'unpaid',
         }),
       });
 
@@ -150,9 +141,7 @@ export function QuickCheckoutModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          amount: item.price,
           orderId: orderData.order.id,
-          customerName,
         }),
       });
 
@@ -179,9 +168,7 @@ export function QuickCheckoutModal({
 
     try {
       const query = new URLSearchParams({
-        trx_id: qrisData.trx_id,
         order_id: orderResult.id,
-        amount: String(qrisData.amount),
       });
 
       const res = await fetch(`/api/payment/status/${encodeURIComponent(qrisData.qris_id)}?${query.toString()}`);
@@ -246,9 +233,6 @@ export function QuickCheckoutModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           orderId: orderResult.id,
-          trxId: qrisData.trx_id,
-          amount: qrisData.amount,
-          manualConfirmed: true,
           paymentProofUrl: proofBase64,
         }),
       });
@@ -257,6 +241,10 @@ export function QuickCheckoutModal({
       if (data.success && data.paid && data.order) {
         setOrderResult(data.order);
         setStep('success');
+      } else if (data.success && data.status === 'PENDING_REVIEW') {
+        setErrorMsg(data.message);
+        setShowManualProof(false);
+        handleClearProof();
       } else {
         throw new Error(data.message || data.error || 'Gagal mengonfirmasi pembayaran.');
       }
@@ -648,10 +636,10 @@ export function QuickCheckoutModal({
                       {verifying ? (
                         <>
                           <Loader2 className="w-3 h-3 animate-spin" />
-                          <span>Mengirim Bukti & Memverifikasi...</span>
+                          <span>Mengirim Bukti...</span>
                         </>
                       ) : (
-                        <span>Kirim Bukti Screenshot & Konfirmasi</span>
+                        <span>Kirim Bukti Screenshot</span>
                       )}
                     </button>
                   </div>

@@ -201,6 +201,9 @@ export interface MerchOrder {
   supplierUrl?: string;
   trackingNumber?: string;
   paymentProofUrl?: string;
+  qrisId?: string;
+  qrisTrxId?: string;
+  qrisAmount?: number;
   createdAt: string;
 }
 

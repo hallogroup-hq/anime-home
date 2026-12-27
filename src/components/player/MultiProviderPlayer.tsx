@@ -36,8 +36,9 @@ export function MultiProviderPlayer({
     if (streamMatrix && streamMatrix.qualities && streamMatrix.qualities.length > 0) {
       return streamMatrix;
     }
-    return db.getSecureStreamMatrix(episodeId);
-  }, [episodeId, streamMatrix]);
+    // Tiket hanya bisa ditandatangani server, jadi tidak ada fallback di browser.
+    return { qualities: [], variantsByQuality: {} as Record<QualityLabel, StreamVariant[]> };
+  }, [streamMatrix]);
 
   // Resolusi terpilih (default: 720p jika ada, atau Auto jika ada, atau resolusi pertama)
   const defaultQuality = useMemo(() => {
