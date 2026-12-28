@@ -119,7 +119,8 @@ export class SamehadakuScraper {
     const page = await this.fetch(episodeUrl);
     const episodes = collect(page);
     const seriesLinks = [...new Set([...page.matchAll(/href=['"]([^'"]*\/anime\/[^'"/]+\/?)['"]/gi)].map(m => m[1]))];
-    for (const link of seriesLinks.slice(0, 3)) {
+    // Halaman episode kadang menautkan serial season lain, jadi alamat dari slug-nya sendiri dicoba dulu
+    for (const link of [...new Set([`/anime/${slug}/`, ...seriesLinks.slice(0, 3)])]) {
       const fromSeries = collect(await this.fetch(new URL(link, episodeUrl).href));
       if (fromSeries.size > 0) {
         for (const [ordinal, url] of fromSeries) episodes.set(ordinal, url);

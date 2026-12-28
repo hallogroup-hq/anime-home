@@ -24,7 +24,7 @@ function assert(ok: boolean, msg: string) {
 // ---------------------------------------------------------------- situs tiruan
 const OTAKU = 'https://otakudesu.host';
 const SAME = 'https://samehadaku.casa';
-interface Series { slug: string; title: string; episodes: number[]; noVideo?: number[]; multiServer?: number[] }
+interface Series { slug: string; title: string; episodes: number[]; noVideo?: number[]; multiServer?: number[]; wrongSeries?: number[] }
 let otaku: Series[] = [];
 let same: (Series & { latest: number })[] = [];
 let down = false;
@@ -64,6 +64,9 @@ function page(url: URL): { status: number; body?: string; location?: string } {
     const s = same.find((x) => p.startsWith(`/${x.slug}-episode-`));
     if (s) {
       const n = Number(p.match(/episode-(\d+)/)![1]);
+      if (s.wrongSeries?.includes(n)) {
+        return { status: 200, body: `<a href="${SAME}/anime/${s.slug}-season-lama/">Serial</a><iframe src="https://www.blogger.com/video.g?token=${s.slug}-${n}-panjang-sekali"></iframe>` };
+      }
       if (s.multiServer?.includes(n)) {
         // Susunan halaman baru: iframe tiap server tersimpan di atribut data-embed
         const servers = [
@@ -211,6 +214,10 @@ async function main() {
   assert(servers.map((v: any) => v.k).join() === '720p,480p,1080p,Auto' && servers[1].i === 'prov-mega', 'Kualitas dan penyedia tiap server benar');
   assert(servers[0].u.endsWith('&x=1') && servers[1].u.endsWith('#kunci-480'), 'Alamat video utuh setelah entity HTML dibuka');
   assert(samePosts() === postsBefore, 'Server di halaman tidak diminta lagi lewat AJAX');
+  same[0].episodes.push(9, 10); same[0].latest = 10; same[0].wrongSeries = [10];
+  await sync();
+  const afterWrong = await ordinals(B);
+  assert(afterWrong.includes(9) && afterWrong.includes(10), 'Tautan serial di halaman episode salah: episode lama tetap ditemukan');
   await client.execute("UPDATE stream_variants SET embed_url = '/embed/player?x=1' WHERE episode_id = 'ep-zzuji-kota-awan-2'");
   const repaired = await sync();
   assert(repaired.newEpisodesCount === 1 && repaired.updates[0].episodeNumber === 2, 'Episode berisi klip contoh diperbaiki dengan video asli');
